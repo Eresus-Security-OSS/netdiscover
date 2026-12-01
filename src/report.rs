@@ -6,6 +6,7 @@ mod snapshot_diff;
 pub(crate) use snapshot_diff::compare_snapshots;
 
 use std::{
+    collections::BTreeMap,
     error::Error,
     fmt,
     io::{self, Write},
@@ -14,15 +15,50 @@ use std::{
 use serde::Serialize;
 
 use crate::inventory::{Host, Inventory, Lease};
+use crate::mac_vendors::VendorDb;
 use crate::port_scan::{ScanResult, TargetScan};
 
 use devices::Device;
 
 #[derive(Serialize)]
-struct GroupedReport<'a> {
+struct Report<'a> {
     #[serde(flatten)]
     inventory: &'a Inventory,
-    devices: &'a [Device<'a>],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    devices: Option<&'a [Device<'a>]>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    mac_vendor_hints: VendorHints<'a>,
+}
+
+type VendorHints<'a> = BTreeMap<&'a str, &'a str>;
+
+fn vendor_hints<'a>(inventory: &'a Inventory, db: Option<&'a VendorDb>) -> VendorHints<'a> {
+    let mut hints = BTreeMap::new();
+    if let Some(db) = db {
+        let macs = inventory
+            .interfaces
+            .values()
+            .filter_map(|link| link.mac.as_deref())
+            .chain(inventory.hosts.iter().flat_map(|host| {
+                let obs = &host.observations;
+                obs.neighbor_cache
+                    .iter()
+                    .map(|entry| entry.mac.as_str())
+                    .chain(
+                        obs.dhcp_leases
+                            .iter()
+                            .filter_map(|lease| lease.mac.as_deref()),
+                    )
+            }));
+        for mac in macs {
+            if !hints.contains_key(mac)
+                && let Some(name) = db.lookup(mac)
+            {
+                hints.insert(mac, name);
+            }
+        }
+    }
+    hints
 }
 
 #[derive(Copy, Clone, PartialEq, Eq)]
@@ -37,21 +73,33 @@ pub(crate) fn write(
     inventory: &Inventory,
     format: Format,
     group_devices: bool,
+    vendors: Option<&VendorDb>,
     mut out: impl Write,
 ) -> Result<(), Box<dyn Error>> {
     let devices = group_devices.then(|| devices::group(inventory));
+    let report = Report {
+        inventory,
+        devices: devices.as_deref(),
+        mac_vendor_hints: vendor_hints(inventory, vendors),
+    };
     match format {
-        Format::Text => text(inventory, devices.as_deref(), &mut out)?,
+        Format::Text => text(
+            inventory,
+            report.devices,
+            &report.mac_vendor_hints,
+            &mut out,
+        )?,
         Format::Json => {
-            if let Some(devices) = devices.as_deref() {
-                serde_json::to_writer_pretty(&mut out, &GroupedReport { inventory, devices })?;
-            } else {
-                serde_json::to_writer_pretty(&mut out, inventory)?;
-            }
+            serde_json::to_writer_pretty(&mut out, &report)?;
             writeln!(out)?;
         }
-        Format::Svg => diagram::write(inventory, devices.as_deref(), &mut out)?,
-        Format::Html => html::write(inventory, devices.as_deref(), &mut out)?,
+        Format::Svg => diagram::write(
+            inventory,
+            report.devices,
+            &report.mac_vendor_hints,
+            &mut out,
+        )?,
+        Format::Html => html::write(&report, &mut out)?,
     }
     out.flush()?;
     Ok(())
@@ -76,7 +124,27 @@ impl fmt::Display for Visible<'_> {
     }
 }
 
-struct LeaseDetails<'a>(&'a Lease);
+struct VendorHint<'a>(Option<&'a str>);
+
+impl fmt::Display for VendorHint<'_> {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(vendor) = self.0 {
+            write!(out, " · vendor hint: {}", Visible(vendor))?;
+        }
+        Ok(())
+    }
+}
+
+struct MacDetails<'a>(&'a str, &'a VendorHints<'a>);
+
+impl fmt::Display for MacDetails<'_> {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self(mac, hints) = *self;
+        write!(out, "MAC {mac}{}", VendorHint(hints.get(mac).copied()))
+    }
+}
+
+struct LeaseDetails<'a>(&'a Lease, &'a VendorHints<'a>);
 
 impl fmt::Display for LeaseDetails<'_> {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -86,7 +154,7 @@ impl fmt::Display for LeaseDetails<'_> {
             write!(out, " · hostname {}", Visible(hostname))?;
         }
         if let Some(mac) = &lease.mac {
-            write!(out, " · MAC {mac}")?;
+            write!(out, " · {}", MacDetails(mac, self.1))?;
         }
         if let Some(expiry) = lease.expires_at_unix {
             write!(out, " · expiry {expiry} (Unix seconds)")
@@ -99,6 +167,7 @@ impl fmt::Display for LeaseDetails<'_> {
 fn text(
     inventory: &Inventory,
     devices: Option<&[Device<'_>]>,
+    hints: &VendorHints<'_>,
     mut out: impl Write,
 ) -> io::Result<()> {
     writeln!(out, "Local network inventory")?;
@@ -130,7 +199,7 @@ fn text(
     for (name, interface) in &inventory.interfaces {
         write!(out, "  {} (index {})", Visible(name), interface.index)?;
         if let Some(mac) = &interface.mac {
-            write!(out, " MAC {mac}")?;
+            write!(out, " {}", MacDetails(mac, hints))?;
         }
         if let Some(master) = &interface.master {
             write!(out, " master {}", Visible(master))?;
@@ -152,7 +221,7 @@ fn text(
         for device in devices {
             writeln!(out, "  [{}] {}", Visible(device.interface), device.identity)?;
             for host in &device.hosts {
-                address_text(&mut out, inventory, host, "  ")?;
+                address_text(&mut out, inventory, host, hints, "  ")?;
             }
         }
     } else {
@@ -161,7 +230,7 @@ fn text(
             writeln!(out, "  (none)")?;
         }
         for host in &inventory.hosts {
-            address_text(&mut out, inventory, host, "")?;
+            address_text(&mut out, inventory, host, hints, "")?;
         }
     }
     if !inventory.mdns_cache_requested {
@@ -238,6 +307,7 @@ fn address_text(
     mut out: impl Write,
     inventory: &Inventory,
     host: &Host,
+    hints: &VendorHints<'_>,
     indent: &str,
 ) -> io::Result<()> {
     let obs = &host.observations;
@@ -254,7 +324,7 @@ fn address_text(
             .get(&host.interface)
             .and_then(|link| link.mac.as_deref())
         {
-            write!(out, " MAC {mac}")?;
+            write!(out, " {}", MacDetails(mac, hints))?;
         }
         writeln!(out)?;
     }
@@ -265,14 +335,18 @@ fn address_text(
         writeln!(out, "{indent}    TCP connection accepted")?;
     }
     for neighbor in &obs.neighbor_cache {
-        write!(out, "{indent}    Neighbor cache: MAC {}", neighbor.mac)?;
+        write!(
+            out,
+            "{indent}    Neighbor cache: {}",
+            MacDetails(&neighbor.mac, hints)
+        )?;
         for state in &neighbor.states {
             write!(out, " {}", Visible(state))?;
         }
         writeln!(out)?;
     }
     for lease in &obs.dhcp_leases {
-        writeln!(out, "{indent}    {}", LeaseDetails(lease))?;
+        writeln!(out, "{indent}    {}", LeaseDetails(lease, hints))?;
     }
     for service in &obs.mdns_services {
         write!(

@@ -687,3 +687,74 @@ esac
         assert!(String::from_utf8_lossy(&invalid.stderr).contains("mutually exclusive"));
     }
 }
+
+#[test]
+fn annotates_global_macs_offline_with_the_most_specific_vendor() {
+    let cmds = Fixture::new("vendors");
+    cmds.script("ip", r#"
+case "$*" in
+  '-j -d address show') printf '%s\n' '[
+    {"ifindex":2,"ifname":"en0","link_type":"ether","address":"00:11:22:01:02:03","addr_info":[{"local":"192.168.1.2","prefixlen":24,"scope":"global"}]}
+  ]' ;;
+  '-j neighbor show') printf '%s\n' '[
+    {"dst":"192.168.1.3","dev":"en0","lladdr":"00:11:22:37:8f:a0","state":["STALE"]},
+    {"dst":"192.168.1.4","dev":"en0","lladdr":"02:11:22:01:02:03","state":["STALE"]},
+    {"dst":"192.168.1.5","dev":"en0","lladdr":"01:11:22:01:02:03","state":["STALE"]},
+    {"dst":"192.168.1.6","dev":"en0","lladdr":"00:33:44:01:02:03","state":["STALE"]}
+  ]' ;;
+  *) exit 4 ;;
+esac
+"#);
+    cmds.script("ss", "exit 0");
+    let leases = cmds.0.join("leases");
+    fs::write(&leases, "0 00:11:22:3f:0f:00 192.168.1.7 office *\n").unwrap();
+    let table = cmds.0.join("manuf");
+    let name = "Most Specific </ScRiPt><script>window.untrusted=1</script>";
+    fs::write(
+        &table,
+        format!("# prefix table\n\n00:11:22:37:80/36\tSpecific\t{name}\n00:11:22 Wide Wide Network, Inc.\n00:11:22:30/28\tMid\n02:11:22 Local\n01:11:22 Multicast\n"),
+    ).unwrap();
+    let args = [
+        "--dhcp-leases",
+        "en0",
+        leases.to_str().unwrap(),
+        "--mac-vendors",
+        table.to_str().unwrap(),
+    ];
+    let snapshot = cmds.success(&[&args[..], &["--json"]].concat());
+    let mut json: Value = serde_json::from_slice(&snapshot).unwrap();
+    let hints = json
+        .as_object_mut()
+        .unwrap()
+        .remove("mac_vendor_hints")
+        .unwrap();
+    assert_eq!(
+        hints,
+        serde_json::json!({
+            "00:11:22:01:02:03": "Wide Network, Inc.",
+            "00:11:22:37:8f:a0": name,
+            "00:11:22:3f:0f:00": "Mid",
+        })
+    );
+    let baseline = cmds.success(&[&args[..3], &["--json"]].concat());
+    assert_eq!(json, serde_json::from_slice::<Value>(&baseline).unwrap());
+    let old = cmds.0.join("old.json");
+    let new = cmds.0.join("new.json");
+    fs::write(&old, baseline).unwrap();
+    fs::write(&new, snapshot).unwrap();
+    let diff = cmds.success(&["--diff", old.to_str().unwrap(), new.to_str().unwrap()]);
+    assert!(String::from_utf8(diff).unwrap().contains("No changes"));
+
+    let text = String::from_utf8(cmds.success(&args)).unwrap();
+    assert!(text.contains("00:11:22:37:8f:a0 · vendor hint: Most Specific"));
+    assert!(text.contains("00:11:22:3f:0f:00 · vendor hint: Mid"));
+    let svg = String::from_utf8(cmds.success(&[&args[..], &["--svg"]].concat())).unwrap();
+    assert!(svg.contains("vendor hint: Most Specific &lt;/ScRiPt&gt;"));
+    let html = String::from_utf8(cmds.success(&[&args[..], &["--html"]].concat())).unwrap();
+    assert!(html.contains(r"Most Specific \u003c/ScRiPt>") && !html.contains(name));
+
+    fs::write(&table, "# invalid prefix\n00:11:22/36 Invalid\n").unwrap();
+    let invalid = cmds.run(&args);
+    assert!(!invalid.status.success() && invalid.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&invalid.stderr).contains("line 2"));
+}

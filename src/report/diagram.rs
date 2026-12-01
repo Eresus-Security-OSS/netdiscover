@@ -8,7 +8,7 @@ use crate::inventory::{Host, Interface, Inventory, Socket};
 use crate::port_scan::{DiscoveredPortScans, PortScan, ScanResult, TargetScan};
 
 use super::devices::{Device, MacEvidence};
-use super::{LeaseDetails, Visible};
+use super::{LeaseDetails, MacDetails, VendorHints, Visible};
 
 const WIDTH: usize = 1000;
 const LEFT: usize = 36;
@@ -75,6 +75,7 @@ impl Branch<'_> {
 pub(super) fn write(
     inventory: &Inventory,
     devices: Option<&[Device<'_>]>,
+    hints: &VendorHints<'_>,
     mut out: impl Write,
 ) -> io::Result<()> {
     let mut branches = BTreeMap::<&str, Branch<'_>>::new();
@@ -245,7 +246,7 @@ pub(super) fn write(
             .iter()
             .filter(|(_, branch)| (branch.address_count == 0) == empty)
         {
-            interface_branch(&mut out, top, name, branch)?;
+            interface_branch(&mut out, top, name, branch, hints)?;
             top += branch.height();
         }
     }
@@ -264,6 +265,7 @@ fn interface_branch(
     top: usize,
     name: &str,
     branch: &Branch<'_>,
+    hints: &VendorHints<'_>,
 ) -> io::Result<()> {
     writeln!(out, r#"  <g class="interface">"#)?;
     write!(out, "    <title>Interface {}", Xml(Visible(name)))?;
@@ -274,6 +276,11 @@ fn interface_branch(
         }
         if let Some(kind) = &link.kind {
             write!(out, " · kind {}", Xml(Visible(kind)))?;
+        }
+        if let Some(mac) = &link.mac
+            && hints.contains_key(mac.as_str())
+        {
+            write!(out, "\n{}", Xml(MacDetails(mac, hints)))?;
         }
     }
     writeln!(out, "</title>")?;
@@ -337,11 +344,12 @@ fn interface_branch(
 
     if count != 0 {
         let mut y = top + INTERFACE_HEADER;
+        let local_mac = branch.link.and_then(|link| link.mac.as_deref());
         let mut tail = title_y;
         for device in &branch.devices {
             tail = y + 14;
             branch_tick(out, rail, tail)?;
-            device_node(out, y, device)?;
+            device_node(out, y, device, local_mac, hints)?;
             y += device_height(device);
         }
         if !branch.hosts.is_empty() {
@@ -357,6 +365,8 @@ fn interface_branch(
                         row_y,
                         host,
                         *conflicting,
+                        local_mac,
+                        hints,
                     )?;
                 }
             }
@@ -381,9 +391,26 @@ fn device_height(device: &Device<'_>) -> usize {
     DEVICE_HEADER + ROW_STEP * device.hosts.len().div_ceil(2)
 }
 
-fn device_node(out: &mut impl Write, y: usize, device: &Device<'_>) -> io::Result<()> {
+fn device_node(
+    out: &mut impl Write,
+    y: usize,
+    device: &Device<'_>,
+    local_mac: Option<&str>,
+    hints: &VendorHints<'_>,
+) -> io::Result<()> {
     writeln!(out, r#"    <g class="device">"#)?;
     let width = RIGHT - CONTENT_X;
+    let vendor = match device.identity {
+        MacEvidence::Known { mac } => hints.get(mac).copied(),
+        _ => None,
+    };
+    if let Some(vendor) = vendor {
+        writeln!(
+            out,
+            "      <title>Vendor hint: {}</title>",
+            Xml(Visible(vendor))
+        )?;
+    }
     writeln!(
         out,
         r#"      <rect class="device-band" x="{CONTENT_X}" y="{y}" width="{width}" height="30" rx="6"/>"#
@@ -398,7 +425,7 @@ fn device_node(out: &mut impl Write, y: usize, device: &Device<'_>) -> io::Resul
     for (index, host) in device.hosts.iter().enumerate() {
         let x = CONTENT_X + index % 2 * COLUMN_STEP;
         let row = y + DEVICE_HEADER + index / 2 * ROW_STEP;
-        address_node(out, x, row, host, false)?;
+        address_node(out, x, row, host, false, local_mac, hints)?;
     }
     writeln!(out, "    </g>")
 }
@@ -409,6 +436,8 @@ fn address_node(
     y: usize,
     host: &Host,
     conflicting: bool,
+    local_mac: Option<&str>,
+    hints: &VendorHints<'_>,
 ) -> io::Result<()> {
     let obs = &host.observations;
     let lease = obs.dhcp_leases.first();
@@ -426,6 +455,11 @@ fn address_node(
             address.prefix_len,
             Xml(Visible(&address.scope))
         )?;
+        if let Some(mac) = local_mac
+            && hints.contains_key(mac)
+        {
+            write!(out, "\n{}", Xml(MacDetails(mac, hints)))?;
+        }
     }
     if obs.icmp_echo_reply {
         write!(out, "\nICMP echo reply")?;
@@ -434,13 +468,17 @@ fn address_node(
         write!(out, "\nTCP connection accepted")?;
     }
     for neighbor in &obs.neighbor_cache {
-        write!(out, "\nNeighbor cache: MAC {}", neighbor.mac)?;
+        write!(
+            out,
+            "\nNeighbor cache: {}",
+            Xml(MacDetails(&neighbor.mac, hints))
+        )?;
         for state in &neighbor.states {
             write!(out, " {}", Xml(Visible(state)))?;
         }
     }
     for lease in &obs.dhcp_leases {
-        write!(out, "\n{}", Xml(LeaseDetails(lease)))?;
+        write!(out, "\n{}", Xml(LeaseDetails(lease, hints)))?;
     }
     for service in &obs.mdns_services {
         write!(

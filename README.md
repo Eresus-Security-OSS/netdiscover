@@ -47,6 +47,19 @@ cargo run -- --group-devices --svg > devices.svg
 
 The flag works with text, SVG, HTML, and JSON without changing discovery or scans. JSON adds a `devices` list with an interface, MAC status (`known`, `missing`, or `conflicting`), a `mac` for known groups, and an `addresses` list. The original `hosts` entries retain the observations.
 
+## Look up MAC vendors offline
+
+Export a [Wireshark manufacturer table](https://www.wireshark.org/docs/man-pages/tshark.html) once, then use it as a local file. Netdiscover does not require TShark at runtime, download a table, or send queries for this lookup.
+
+```sh
+tshark -G manuf > mac-vendors.txt
+cargo run -- --mac-vendors mac-vendors.txt --html > network.html
+```
+
+The longest matching prefix wins. Hints apply to observed or configured, globally administered unicast MACs; locally administered, multicast, and unlisted MACs get no hint. The name is the registered organization for the prefix, not proof of who made the device or what OS it runs.
+
+Text labels hints next to the MAC, HTML also searches by vendor, and SVG includes hints in tooltips. JSON adds a `mac_vendor_hints` map keyed by MAC when matches exist. Vendor names are not considered changes by snapshot diff.
+
 ## Import DHCP leases
 
 Copy the dnsmasq lease file from your router or DHCP server, then associate it with a local interface:

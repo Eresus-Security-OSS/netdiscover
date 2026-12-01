@@ -52,7 +52,7 @@ button:not(:disabled):active { background: #dae8f5; }
 .lane { margin-top: 1.25rem; }
 .lane h3 { display: flex; align-items: center; gap: .7rem; font-size: 1.03rem; overflow-wrap: anywhere; }
 .lane h3::before { content: ''; flex: 0 0 .65rem; height: .65rem; border-radius: .15rem; background: var(--accent); }
-.lane-meta { margin-left: 1.35rem; }
+.lane-meta { margin-left: 1.35rem; overflow-wrap: anywhere; }
 .lane-body { display: grid; gap: .48rem; position: relative; margin: .58rem 0 0 .3rem; padding-left: 1rem; border-left: 1px solid var(--rail); }
 .entry, .supplement { background: var(--panel); border: 1px solid var(--edge); border-radius: .72rem; }
 .entry { position: relative; min-width: 0; }
