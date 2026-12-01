@@ -6,7 +6,7 @@ use std::{
     io::{self, Write},
 };
 
-use crate::inventory::Inventory;
+use crate::inventory::{Inventory, Lease};
 use crate::port_scan::{ScanResult, TargetScan};
 
 #[derive(Copy, Clone, PartialEq, Eq)]
@@ -52,9 +52,32 @@ impl fmt::Display for Visible<'_> {
     }
 }
 
+struct LeaseDetails<'a>(&'a Lease);
+
+impl fmt::Display for LeaseDetails<'_> {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let lease = self.0;
+        out.write_str("DHCP lease")?;
+        if let Some(hostname) = &lease.hostname {
+            write!(out, " · hostname {}", Visible(hostname))?;
+        }
+        if let Some(mac) = &lease.mac {
+            write!(out, " · MAC {mac}")?;
+        }
+        if let Some(expiry) = lease.expires_at_unix {
+            write!(out, " · expiry {expiry} (Unix seconds)")
+        } else {
+            out.write_str(" · no expiry")
+        }
+    }
+}
+
 fn text(inventory: &Inventory, mut out: impl Write) -> io::Result<()> {
     writeln!(out, "Local network inventory")?;
-    writeln!(out, "Cache and advertisements do not verify reachability.")?;
+    writeln!(
+        out,
+        "Cache, leases, and advertisements do not verify reachability."
+    )?;
     if let Some(discovery) = &inventory.active_discovery {
         writeln!(
             out,
@@ -128,6 +151,9 @@ fn text(inventory: &Inventory, mut out: impl Write) -> io::Result<()> {
                 write!(out, " {}", Visible(state))?;
             }
             writeln!(out)?;
+        }
+        for lease in &obs.dhcp_leases {
+            writeln!(out, "    {}", LeaseDetails(lease))?;
         }
         for service in &obs.mdns_services {
             write!(

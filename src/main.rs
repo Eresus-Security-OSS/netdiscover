@@ -11,6 +11,7 @@ const HELP: &str = "\
 Usage: netdiscover [--json | --svg] [--discover IFACE] [--mdns-cache]
                    [--scan-ports IFACE IP | --scan-discovered-ports]
                    [--ports LIST]
+                   [--dhcp-leases IFACE FILE]...
 
 Snapshot local Linux interfaces, the ARP/NDP cache, and TCP/UDP socket bindings.
 Requires ip and ss from iproute2. The default does not send probes.
@@ -35,6 +36,9 @@ Requires ip and ss from iproute2. The default does not send probes.
                 Example: --ports common,8443,27017,30000-30002
   --mdns-cache  Include resolved services via avahi-browse (Avahi daemon
                 required). Browsing or resolution may issue mDNS queries.
+  --dhcp-leases IFACE FILE
+                Import dnsmasq leases for an interface. Repeat for more files.
+                Imported leases do not trigger probes or prove reachability.
   -h, --help    Show this help
 ";
 
@@ -45,6 +49,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     let mut scan = None;
     let mut scan_discovered = false;
     let mut ports = None;
+    let mut leases = Vec::new();
     let mut args = env::args_os().skip(1);
     while let Some(arg) = args.next() {
         let requested = match arg.to_str() {
@@ -98,6 +103,19 @@ fn run() -> Result<(), Box<dyn Error>> {
                 mdns = true;
                 continue;
             }
+            Some("--dhcp-leases") => {
+                let interface = args
+                    .next()
+                    .and_then(|arg| arg.into_string().ok())
+                    .filter(|name| !name.is_empty() && !name.starts_with("--"))
+                    .ok_or("--dhcp-leases requires an interface name and a file")?;
+                let path = args
+                    .next()
+                    .filter(|arg| !arg.is_empty() && !arg.to_string_lossy().starts_with("--"))
+                    .ok_or("--dhcp-leases requires a file after the interface")?;
+                leases.push((interface, std::path::PathBuf::from(path)));
+                continue;
+            }
             Some("-h" | "--help") => {
                 print!("{HELP}");
                 return Ok(());
@@ -127,6 +145,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             .map(|(interface, ip)| (interface.as_str(), *ip)),
         scan_discovered,
         ports.as_deref().unwrap_or(port_scan::COMMON_TCP),
+        &leases,
     )?;
     report::write(&inventory, format, io::stdout().lock())?;
     Ok(())

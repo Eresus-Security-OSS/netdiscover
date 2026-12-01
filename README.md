@@ -27,6 +27,18 @@ cargo run -- --discover wlan0 --scan-discovered-ports --svg > network.svg
 
 Open `network.svg` in a browser. The branches group addresses by the interface where they were observed; they do not show physical links. Use `--json` instead of `--svg` for machine-readable output. Without either flag, the report is plain text. Add `--mdns-cache` to include services known to Avahi; browsing or resolution may send mDNS queries.
 
+## Import DHCP leases
+
+Copy the dnsmasq lease file from your router or DHCP server, then associate it with a local interface:
+
+```sh
+cargo run -- --dhcp-leases wlan0 ./dnsmasq.leases --json > inventory.json
+```
+
+Repeat `--dhcp-leases IFACE FILE` for other files or interfaces. The importer accepts dnsmasq’s five-column DHCPv4 and DHCPv6 lease rows. Use a file with Unix expiration timestamps (`0` means no expiry); lease-duration files from dnsmasq builds without a real-time clock are not supported. DHCPv6 rows can supply a hostname but do not contain an Ethernet MAC.
+
+Imported rows appear as `dhcp_leases` on matching interface/IP entries in JSON. Text and SVG label them as DHCP evidence. Old entries are retained, and a lease alone does not verify reachability or trigger a bulk port scan.
+
 ## Choose which TCP ports to check
 
 Only scan devices you are authorized to check. Use `--scan-ports IFACE IP` for one numeric IP, or `--discover IFACE --scan-discovered-ports` for eligible peers on that interface. The two scan modes cannot be combined.
