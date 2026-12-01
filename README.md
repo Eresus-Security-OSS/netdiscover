@@ -27,6 +27,16 @@ cargo run -- --discover wlan0 --scan-discovered-ports --svg > network.svg
 
 Open `network.svg` in a browser. The branches group addresses by the interface where they were observed; they do not show physical links. Use `--json` instead of `--svg` for machine-readable output. Without either flag, the report is plain text. Add `--mdns-cache` to include services known to Avahi; browsing or resolution may send mDNS queries.
 
+## Group addresses by device
+
+```sh
+cargo run -- --group-devices --svg > devices.svg
+```
+
+`--group-devices` puts addresses with the same reported MAC on the same interface into one group. It uses MAC evidence from local interfaces, the ARP/NDP cache, and imported DHCP leases. Addresses with no MAC or conflicting MACs each stay in their own group. A group is an inventory hint, not proof of physical device identity.
+
+The flag works with text, SVG, and JSON without changing discovery or scans. JSON adds a `devices` list with an interface, MAC status (`known`, `missing`, or `conflicting`), a `mac` for known groups, and an `addresses` list. The original `hosts` entries retain the observations.
+
 ## Import DHCP leases
 
 Copy the dnsmasq lease file from your router or DHCP server, then associate it with a local interface:
