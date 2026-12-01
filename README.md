@@ -66,6 +66,19 @@ cargo run -- --discover wlan0 --scan-discovered-ports \
 
 A successful TCP connection verifies that the port accepted a connection at scan time. Service labels are guesses based on port numbers: TCP 445 suggests SMB but does not distinguish Samba from Windows. A port that is not reported open may be closed, filtered, or unresponsive. Remote UDP ports are not scanned.
 
+## Compare saved snapshots
+
+Save two JSON inventories with the same discovery settings and, if scanning ports, the same port selection. Compare them offline:
+
+```sh
+cargo run -- --diff before.json after.json
+cargo run -- --diff before.json after.json --json
+```
+
+The comparison tracks addresses by interface and IP, and device groups by interface and unambiguous MAC. You do not need `--group-devices` in the saved snapshots. “No longer seen” means absent from the newer inventory, not necessarily disconnected.
+
+TCP results show the previous and current observation for ports reported open in exactly one snapshot. A port can be `open`, `checked_not_observed_open`, `not_checked`, or `coverage_unknown`. Older snapshots without `checked_tcp_ports` cannot establish that an unreported port was checked. A failed or skipped scan is not evidence that a port closed. The comparison does not include advertised services or local socket bindings.
+
 ## Discovery scope
 
 - The default snapshot sends no probes. Cache entries and mDNS advertisements can be stale; they are not proof of current reachability.

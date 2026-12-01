@@ -253,9 +253,15 @@ esac
         "--dhcp-leases",
         "en0",
         leases.to_str().unwrap(),
+        "--ports",
+        "445,22,445",
     ];
     let batch: Value =
         serde_json::from_slice(&cmds.success(&[&args[..], &["--json"]].concat())).unwrap();
+    assert_eq!(
+        batch["discovered_port_scans"]["checked_tcp_ports"],
+        serde_json::json!([22, 445])
+    );
     let targets = batch["discovered_port_scans"]["targets"]
         .as_array()
         .unwrap();
@@ -536,4 +542,97 @@ esac
     );
     assert!(!group.contains("fe80::20 on en1") && !group.contains("192.168.1.24"));
     assert!(svg.contains(">Conflicting MAC evidence<"));
+}
+
+#[test]
+fn compares_snapshots_offline_with_scoped_devices_and_exact_port_coverage() {
+    let cmds = Fixture::new("snapshot-diff");
+    let before = cmds.0.join("before.json");
+    let after = cmds.0.join("after.json");
+    let old = serde_json::json!({
+        "interfaces": {"en0":{"mac":"02:00:00:00:00:01"}, "en1":{"mac":null}},
+        "hosts":[
+            {"interface":"en0","ip":"192.168.1.1","configured_address":{"prefix_len":24}},
+            {"interface":"en0","ip":"192.168.1.3","neighbor_cache":[{"mac":"02:00:00:00:00:03"}]},
+            {"interface":"en0","ip":"fe80::2","neighbor_cache":[{"mac":"02:00:00:00:00:02"}]},
+            {"interface":"en1","ip":"fe80::2","neighbor_cache":[{"mac":"02:00:00:00:00:02"}]},
+            {"interface":"en0","ip":"192.168.1.40"},
+            {"interface":"en0","ip":"192.168.1.41"}
+        ],
+        "discovered_port_scans":{"interface":"en0","checked_tcp_ports":[22,80,443,445,631],"targets":[
+            {"status":"scanned","ip":"192.168.1.40","open_tcp_ports":[{"port":22},{"port":443},{"port":631}]},
+            {"status":"scanned","ip":"192.168.1.41","open_tcp_ports":[{"port":80}]}
+        ]}
+    });
+    let new = serde_json::json!({
+        "interfaces": old["interfaces"],
+        "hosts":[
+            {"interface":"en0","ip":"192.168.1.1","configured_address":{"prefix_len":24}},
+            {"interface":"en0","ip":"192.168.1.2","dhcp_leases":[{"mac":"02:00:00:00:00:02"}]},
+            {"interface":"en1","ip":"fe80::2","neighbor_cache":[{"mac":"02:00:00:00:00:02"}]},
+            {"interface":"en1","ip":"192.168.2.7","neighbor_cache":[{"mac":"02:00:00:00:00:07"}]},
+            {"interface":"en0","ip":"192.168.1.40"},
+            {"interface":"en0","ip":"192.168.1.41","neighbor_cache":[{"mac":"02:00:00:00:00:04"}],
+             "dhcp_leases":[{"mac":"02:00:00:00:00:05"}]}
+        ],
+        "discovered_port_scans":{"interface":"en0","checked_tcp_ports":[22,80,443,445],"targets":[
+            {"status":"scanned","ip":"192.168.1.40","open_tcp_ports":[{"port":22},{"port":445}]},
+            {"status":"failed","ip":"192.168.1.41","reason":"test failure"}
+        ]}
+    });
+    fs::write(&before, old.to_string()).unwrap();
+    fs::write(&after, new.to_string()).unwrap();
+    let paths = ["--diff", before.to_str().unwrap(), after.to_str().unwrap()];
+    let compare = || {
+        serde_json::from_slice::<Value>(&cmds.success(&[&paths[..], &["--json"]].concat())).unwrap()
+    };
+    let diff = compare();
+    assert_eq!(
+        diff["addresses"],
+        serde_json::json!({
+            "newly_seen":[{"interface":"en0","ip":"192.168.1.2"},{"interface":"en1","ip":"192.168.2.7"}],
+            "no_longer_seen":[{"interface":"en0","ip":"192.168.1.3"},{"interface":"en0","ip":"fe80::2"}]
+        })
+    );
+    assert_eq!(
+        diff["devices"],
+        serde_json::json!({
+            "newly_seen":[{"interface":"en1","mac":"02:00:00:00:00:07"}],
+            "no_longer_seen":[{"interface":"en0","mac":"02:00:00:00:00:03"}]
+        })
+    );
+    assert_eq!(
+        diff["tcp_ports"],
+        serde_json::json!([
+            {"interface":"en0","ip":"192.168.1.40","port":443,"previous":"open","current":"checked_not_observed_open"},
+            {"interface":"en0","ip":"192.168.1.40","port":445,"previous":"checked_not_observed_open","current":"open"},
+            {"interface":"en0","ip":"192.168.1.40","port":631,"previous":"open","current":"not_checked"},
+            {"interface":"en0","ip":"192.168.1.41","port":80,"previous":"open","current":"not_checked"}
+        ])
+    );
+
+    let mut legacy = new;
+    legacy
+        .as_object_mut()
+        .unwrap()
+        .remove("discovered_port_scans");
+    legacy["port_scan"] = serde_json::json!({
+        "interface":"en0","ip":"192.168.1.40","tested_tcp_ports":4,"open_tcp_ports":[{"port":22},{"port":445}]
+    });
+    fs::write(&after, legacy.to_string()).unwrap();
+    assert_eq!(compare()["tcp_ports"][0]["current"], "coverage_unknown");
+    let text = String::from_utf8(cmds.success(&paths)).unwrap();
+    assert!(text.contains("tcp/443: observed open → coverage unknown"));
+
+    let same = cmds.success(&["--diff", paths[1], paths[1]]);
+    assert_eq!(
+        String::from_utf8(same).unwrap().trim(),
+        "No changes in address, device, or open TCP port observations."
+    );
+    let incompatible = cmds.run(&[&paths[..], &["--svg"]].concat());
+    assert!(!incompatible.status.success() && incompatible.stdout.is_empty());
+    fs::write(&after, "{\"not-a-snapshot\":true}").unwrap();
+    let invalid = cmds.run(&paths);
+    assert!(!invalid.status.success() && invalid.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&invalid.stderr).contains("after.json"));
 }

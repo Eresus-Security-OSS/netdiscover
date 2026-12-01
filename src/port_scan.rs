@@ -5,6 +5,7 @@ use serde::Serialize;
 #[derive(Serialize)]
 pub(crate) struct PortScan {
     pub interface: String,
+    pub checked_tcp_ports: Vec<u16>,
     #[serde(flatten)]
     pub result: ScanResult,
 }
@@ -19,6 +20,7 @@ pub(crate) struct ScanResult {
 #[derive(Serialize)]
 pub(crate) struct DiscoveredPortScans {
     pub interface: String,
+    pub checked_tcp_ports: Vec<u16>,
     pub targets: Vec<TargetScan>,
 }
 
@@ -73,6 +75,7 @@ pub(crate) fn scan_discovered<E: fmt::Display>(
     });
     DiscoveredPortScans {
         interface: interface.to_owned(),
+        checked_tcp_ports: ports.iter().map(|&(port, _)| port).collect(),
         targets,
     }
 }

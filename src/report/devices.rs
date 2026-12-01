@@ -2,7 +2,7 @@ use std::{collections::BTreeMap, fmt, net::IpAddr};
 
 use serde::{Serialize, Serializer};
 
-use crate::inventory::{Host, Inventory};
+use crate::inventory::{Host, Inventory, agreed_mac};
 
 #[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Serialize)]
 #[serde(tag = "mac_status", rename_all = "snake_case")]
@@ -44,7 +44,7 @@ pub(super) fn group(inventory: &Inventory) -> Vec<Device<'_>> {
             .configured_address
             .as_ref()
             .and_then(|_| inventory.interfaces.get(interface)?.mac.as_deref());
-        let mut macs = local
+        let macs = local
             .into_iter()
             .chain(
                 obs.neighbor_cache
@@ -56,10 +56,10 @@ pub(super) fn group(inventory: &Inventory) -> Vec<Device<'_>> {
                     .iter()
                     .filter_map(|lease| lease.mac.as_deref()),
             );
-        let (identity, singleton) = match macs.next() {
-            Some(mac) if macs.all(|other| other == mac) => (MacEvidence::Known { mac }, None),
-            Some(_) => (MacEvidence::Conflicting, Some(host.ip)),
-            None => (MacEvidence::Missing, Some(host.ip)),
+        let (identity, singleton) = match agreed_mac(macs) {
+            Ok(Some(mac)) => (MacEvidence::Known { mac }, None),
+            Err(()) => (MacEvidence::Conflicting, Some(host.ip)),
+            Ok(None) => (MacEvidence::Missing, Some(host.ip)),
         };
         groups
             .entry((interface, identity, singleton))
