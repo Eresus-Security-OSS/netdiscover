@@ -27,6 +27,16 @@ cargo run -- --discover wlan0 --scan-discovered-ports --svg > network.svg
 
 Open `network.svg` in a browser. Interface lanes group addresses by where they were observed, not by physical links. A filled dot marks an ICMP echo reply or accepted TCP connection; cache, DHCP, and mDNS evidence do not verify reachability. Use `--json` instead of `--svg` for machine-readable output. Without either flag, the report is plain text. Add `--mdns-cache` to include services known to Avahi; browsing or resolution may send mDNS queries.
 
+## Explore an interactive map
+
+```sh
+cargo run -- --html --group-devices > network.html
+```
+
+Open `network.html` in a browser. Search by IP, MAC, or hostname, filter by interface or service, and expand entries to inspect address and port evidence. `--group-devices` is optional. The service filter distinguishes ports that accepted a TCP connection from services advertised over mDNS.
+
+The file contains the snapshot and runs offline; opening it sends no probes. It contains local network details, so share it only with people who should see the inventory. Use `--svg` for a static map.
+
 ## Group addresses by device
 
 ```sh
@@ -35,7 +45,7 @@ cargo run -- --group-devices --svg > devices.svg
 
 `--group-devices` puts addresses with the same reported MAC on the same interface into one group. It uses MAC evidence from local interfaces, the ARP/NDP cache, and imported DHCP leases. Addresses with no MAC or conflicting MACs each stay in their own group. A group is an inventory hint, not proof of physical device identity.
 
-The flag works with text, SVG, and JSON without changing discovery or scans. JSON adds a `devices` list with an interface, MAC status (`known`, `missing`, or `conflicting`), a `mac` for known groups, and an `addresses` list. The original `hosts` entries retain the observations.
+The flag works with text, SVG, HTML, and JSON without changing discovery or scans. JSON adds a `devices` list with an interface, MAC status (`known`, `missing`, or `conflicting`), a `mac` for known groups, and an `addresses` list. The original `hosts` entries retain the observations.
 
 ## Import DHCP leases
 

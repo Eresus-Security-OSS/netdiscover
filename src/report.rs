@@ -1,5 +1,6 @@
 mod devices;
 mod diagram;
+mod html;
 mod snapshot_diff;
 
 pub(crate) use snapshot_diff::compare_snapshots;
@@ -29,6 +30,7 @@ pub(crate) enum Format {
     Text,
     Json,
     Svg,
+    Html,
 }
 
 pub(crate) fn write(
@@ -49,6 +51,7 @@ pub(crate) fn write(
             writeln!(out)?;
         }
         Format::Svg => diagram::write(inventory, devices.as_deref(), &mut out)?,
+        Format::Html => html::write(inventory, devices.as_deref(), &mut out)?,
     }
     out.flush()?;
     Ok(())
