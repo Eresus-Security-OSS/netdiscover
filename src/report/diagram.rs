@@ -7,55 +7,68 @@ use std::{
 use crate::inventory::{Host, Interface, Inventory, Socket};
 use crate::port_scan::{DiscoveredPortScans, PortScan, ScanResult, TargetScan};
 
-use super::devices::Device;
+use super::devices::{Device, MacEvidence};
 use super::{LeaseDetails, Visible};
 
 const WIDTH: usize = 1000;
-const TOP: usize = 144;
-const LEFT: usize = 28;
-const SPINE: usize = 252;
-const NODE_X: usize = 276;
-const NODE_WIDTH: usize = 338;
-const COLUMN_STEP: usize = 358;
-const ROW_STEP: usize = 128;
-const DEVICE_HEADER: usize = 36;
-const SECTION_GAP: usize = 24;
+const LEFT: usize = 36;
+const RIGHT: usize = WIDTH - LEFT;
+const COVER_HEIGHT: usize = 148;
+const TOP: usize = COVER_HEIGHT + 28;
+const CONTENT_X: usize = LEFT + 24;
+const GRID_GAP: usize = 16;
+const NODE_WIDTH: usize = (RIGHT - CONTENT_X - GRID_GAP) / 2;
+const COLUMN_STEP: usize = NODE_WIDTH + GRID_GAP;
+const NODE_HEIGHT: usize = 96;
+const ROW_STEP: usize = NODE_HEIGHT + 12;
+const INTERFACE_HEADER: usize = 62;
+const DEVICE_HEADER: usize = 40;
+const SECTION_GAP: usize = 22;
 const SOCKET_ROW: usize = 42;
 const SCAN_ROW: usize = 28;
 
 const STYLE: &str = r#"  <style>
-    .canvas { fill: #eef3f8; }
-    text { fill: #17283b; font: 14px system-ui, sans-serif; }
-    .heading { font-size: 36px; font-weight: 700; letter-spacing: -0.8px; }
-    .section { font-size: 19px; font-weight: 650; }
-    .meta { fill: #465b71; font-size: 13px; }
+    .canvas { fill: #f4f7fa; }
+    .cover { fill: #102c42; }
+    text { fill: #162f44; font: 14px system-ui, sans-serif; }
+    .heading { fill: #fff; font-size: 36px; font-weight: 700; letter-spacing: -0.7px; }
+    .cover-note { fill: #d3e0e9; font-size: 13px; }
+    .cover-count { fill: #fff; font-size: 14px; font-weight: 650; text-anchor: end; }
+    .section { font-size: 20px; font-weight: 700; }
+    .meta { fill: #475f73; font-size: 13px; }
+    .end { text-anchor: end; }
     .mono { font: 13px ui-monospace, monospace; }
-    .ip { font-size: 12px; font-weight: 700; }
+    .ip { font-size: 15px; font-weight: 700; }
     .port { font-weight: 650; }
-    .panel { fill: #fff; stroke: #bdcad8; }
-    .device-band { fill: #e2ebf4; stroke: #bdcad8; }
-    .trace { fill: none; stroke: #718aa4; }
-    .echo { fill: #186458; }
-    .observed { fill: none; stroke: #465b71; }
+    .panel { fill: #fff; stroke: #cbd7e2; }
+    .device-band { fill: #e7eef6; }
+    .trace { fill: none; stroke: #a0b4c7; }
+    .interface-mark { fill: #2d658a; }
+    .echo, .accepted { fill: #126451; }
+    .conflict { fill: #8f441a; font-weight: 650; }
+    .observed { fill: none; stroke: #56748c; stroke-width: 1.5; }
   </style>"#;
 
 #[derive(Default)]
 struct Branch<'a> {
     link: Option<&'a Interface>,
-    hosts: Vec<&'a Host>,
+    hosts: Vec<(&'a Host, bool)>,
     devices: Vec<&'a Device<'a>>,
+    address_count: usize,
 }
 
 impl Branch<'_> {
     fn height(&self) -> usize {
-        if self.devices.is_empty() {
-            ROW_STEP * self.hosts.len().div_ceil(2).max(1)
-        } else {
-            self.devices
-                .iter()
-                .map(|device| device_height(device))
-                .sum()
+        if self.address_count == 0 {
+            return INTERFACE_HEADER;
         }
+        let rows = self.hosts.len().div_ceil(2) * ROW_STEP;
+        let groups: usize = self
+            .devices
+            .iter()
+            .map(|device| device_height(device))
+            .sum();
+        INTERFACE_HEADER + rows + groups + SECTION_GAP
     }
 }
 
@@ -70,29 +83,28 @@ pub(super) fn write(
     }
     if let Some(devices) = devices {
         for device in devices {
-            branches
-                .entry(device.interface)
-                .or_default()
-                .devices
-                .push(device);
+            let branch = branches.entry(device.interface).or_default();
+            branch.address_count += device.hosts.len();
+            if let [host] = device.hosts.as_slice() {
+                branch
+                    .hosts
+                    .push((host, matches!(device.identity, MacEvidence::Conflicting)));
+            } else {
+                branch.devices.push(device);
+            }
         }
     } else {
         for host in &inventory.hosts {
-            branches
-                .entry(&host.interface)
-                .or_default()
-                .hosts
-                .push(host);
+            let branch = branches.entry(&host.interface).or_default();
+            branch.address_count += 1;
+            branch.hosts.push((host, false));
         }
     }
 
     let network_height = if branches.is_empty() {
         52
     } else {
-        branches
-            .values()
-            .map(|branch| branch.height() + SECTION_GAP)
-            .sum()
+        branches.values().map(Branch::height).sum()
     };
     let scan_top = TOP + network_height;
     let socket_top = scan_top
@@ -118,34 +130,35 @@ pub(super) fn write(
     )?;
     writeln!(
         out,
-        r#"  <title id="map-title">Local network map</title>
-  <desc id="map-desc">Address observations grouped by local interface, followed by any TCP scan results and local socket bindings. Branches show observation scope, not physical links.</desc>"#
+        r#"  <title id="map-title">Local network inventory</title>
+  <desc id="map-desc">LAN addresses organized by observing interface. Filled markers identify addresses that replied to ICMP echo or accepted a TCP connection. The diagram does not show physical links.</desc>"#
     )?;
     writeln!(out, "{STYLE}")?;
     writeln!(
         out,
         r#"  <rect class="canvas" width="{WIDTH}" height="{height}" aria-hidden="true"/>"#
     )?;
+    writeln!(
+        out,
+        r#"  <rect class="cover" width="{WIDTH}" height="{COVER_HEIGHT}" aria-hidden="true"/>"#
+    )?;
     label(
         &mut out,
         LEFT,
-        52,
+        56,
         "heading",
-        format_args!("Local network map"),
+        format_args!("Local network inventory"),
     )?;
     let (count, units) = match devices {
         Some(devices) => (devices.len(), "device groups"),
-        None => (inventory.hosts.len(), "scoped addresses"),
+        None => (inventory.hosts.len(), "addresses"),
     };
     label(
         &mut out,
-        LEFT,
-        78,
-        "meta",
-        format_args!(
-            "{} interfaces / {count} {units} · Branches show observation scope, not physical links.",
-            branches.len(),
-        ),
+        RIGHT,
+        52,
+        "cover-count",
+        format_args!("{count} {units} · {} interfaces", branches.len()),
     )?;
     if let Some(discovery) = &inventory.active_discovery {
         writeln!(out, "  <g>")?;
@@ -159,8 +172,8 @@ pub(super) fn write(
         label(
             &mut out,
             LEFT,
-            100,
-            "meta",
+            91,
+            "cover-note",
             format_args!(
                 "Active discovery: {} · {} IPv4 targets · IPv6 multicast {} · {} IPv4 prefixes skipped · mDNS {}",
                 Visible(&discovery.interface),
@@ -183,8 +196,8 @@ pub(super) fn write(
         label(
             &mut out,
             LEFT,
-            100,
-            "meta",
+            91,
+            "cover-note",
             format_args!(
                 "{} · mDNS {}",
                 if inventory.port_scan.is_some() {
@@ -200,7 +213,22 @@ pub(super) fn write(
             ),
         )?;
     }
-    writeln!(out, r#"  <path class="trace" d="M{LEFT} 120H972"/>"#)?;
+    label(
+        &mut out,
+        LEFT,
+        120,
+        "cover-note",
+        format_args!(
+            "Branches show observation scope, not physical links. Cache, DHCP and mDNS do not verify reachability."
+        ),
+    )?;
+    label(
+        &mut out,
+        RIGHT,
+        120,
+        "cover-note end",
+        format_args!("Filled dot = live reply"),
+    )?;
 
     let mut top = TOP;
     if branches.is_empty() {
@@ -212,9 +240,14 @@ pub(super) fn write(
             format_args!("No interfaces or addresses observed."),
         )?;
     }
-    for (name, branch) in branches {
-        interface_branch(&mut out, top, name, &branch)?;
-        top += branch.height() + SECTION_GAP;
+    for empty in [false, true] {
+        for (name, branch) in branches
+            .iter()
+            .filter(|(_, branch)| (branch.address_count == 0) == empty)
+        {
+            interface_branch(&mut out, top, name, branch)?;
+            top += branch.height();
+        }
     }
     if let Some(scan) = &inventory.port_scan {
         scan_section(&mut out, scan_top, scan)?;
@@ -232,8 +265,6 @@ fn interface_branch(
     name: &str,
     branch: &Branch<'_>,
 ) -> io::Result<()> {
-    let card_top = top + 18;
-    let start = card_top + 30;
     writeln!(out, r#"  <g class="interface">"#)?;
     write!(out, "    <title>Interface {}", Xml(Visible(name)))?;
     if let Some(link) = branch.link {
@@ -247,98 +278,103 @@ fn interface_branch(
     }
     writeln!(out, "</title>")?;
 
-    if let Some(last) = branch.devices.last() {
-        let tail = top + branch.height() - device_height(last) + 16;
-        writeln!(
-            out,
-            r#"    <path class="trace" d="M226 {start}H{SPINE}M{SPINE} {}V{}"/>"#,
-            top + 16,
-            tail.max(start)
-        )?;
-        let mut y = top;
-        for device in &branch.devices {
-            device_node(out, y, device)?;
-            y += device_height(device);
-        }
-    } else if branch.hosts.is_empty() {
+    let rail = LEFT + 5;
+    let title_y = top + 23;
+    writeln!(
+        out,
+        r#"    <rect class="interface-mark" x="{LEFT}" y="{}" width="10" height="10" rx="2"/>"#,
+        title_y - 10
+    )?;
+    label(
+        out,
+        CONTENT_X,
+        title_y,
+        "section",
+        format_args!("{}", short(name, 30)),
+    )?;
+    let count = branch.address_count;
+    if count == 0 {
         label(
             out,
-            NODE_X,
-            start + 5,
-            "meta",
+            RIGHT,
+            title_y,
+            "meta end",
             format_args!("No addresses observed on this interface."),
         )?;
     } else {
-        let tail = top + 8 + ROW_STEP * ((branch.hosts.len() - 1) / 2);
-        writeln!(
-            out,
-            r#"    <path class="trace" d="M226 {start}H{SPINE}M{SPINE} {}V{}"/>"#,
-            top + 8,
-            tail.max(start)
-        )?;
-        for (row, hosts) in branch.hosts.chunks(2).enumerate() {
-            let y = top + row * ROW_STEP;
-            let first = NODE_X + 18;
-            let last = first + (hosts.len() - 1) * COLUMN_STEP;
-            writeln!(
-                out,
-                r#"    <path class="trace" d="M{SPINE} {}H{last}M{first} {}v10"/>"#,
-                y + 8,
-                y + 8
-            )?;
-            if hosts.len() == 2 {
-                writeln!(out, r#"    <path class="trace" d="M{last} {}v10"/>"#, y + 8)?;
-            }
-            address_row(out, y + 18, hosts)?;
-        }
-    }
-
-    writeln!(
-        out,
-        r#"    <rect class="panel" x="{LEFT}" y="{card_top}" width="198" height="102" rx="12"/>"#
-    )?;
-    label(
-        out,
-        LEFT + 16,
-        card_top + 22,
-        "meta",
-        format_args!("Interface"),
-    )?;
-    label(
-        out,
-        LEFT + 16,
-        card_top + 46,
-        "section",
-        format_args!("{}", short(name, 14)),
-    )?;
-    if let Some(mac) = branch.link.and_then(|link| link.mac.as_deref()) {
-        label(out, LEFT + 16, card_top + 67, "mono", format_args!("{mac}"))?;
-    }
-    let vlan = branch.link.and_then(|link| link.vlan_id);
-    let count = if branch.devices.is_empty() {
-        branch.hosts.len()
-    } else {
-        branch.devices.iter().map(|device| device.hosts.len()).sum()
-    };
-    let noun = if count == 1 { "address" } else { "addresses" };
-    if let Some(id) = vlan {
+        let noun = if count == 1 { "address" } else { "addresses" };
         label(
             out,
-            LEFT + 16,
-            card_top + 87,
-            "meta",
-            format_args!("VLAN {id} · {count} {noun}"),
-        )?;
-    } else {
-        label(
-            out,
-            LEFT + 16,
-            card_top + 87,
-            "meta",
+            RIGHT,
+            title_y,
+            "meta end",
             format_args!("{count} {noun}"),
         )?;
     }
+    if let Some(link) = branch.link {
+        write!(
+            out,
+            r#"    <text class="meta" x="{CONTENT_X}" y="{}">Interface #{}"#,
+            top + 44,
+            link.index
+        )?;
+        if let Some(vlan) = link.vlan_id {
+            write!(out, " · VLAN {vlan}")?;
+        }
+        if let Some(mac) = &link.mac {
+            write!(out, " · {mac}")?;
+        }
+        writeln!(out, "</text>")?;
+    } else {
+        label(
+            out,
+            CONTENT_X,
+            top + 44,
+            "meta",
+            format_args!("Interface reported by an observation source"),
+        )?;
+    }
+
+    if count != 0 {
+        let mut y = top + INTERFACE_HEADER;
+        let mut tail = title_y;
+        for device in &branch.devices {
+            tail = y + 14;
+            branch_tick(out, rail, tail)?;
+            device_node(out, y, device)?;
+            y += device_height(device);
+        }
+        if !branch.hosts.is_empty() {
+            writeln!(out, r#"    <g class="address-grid">"#)?;
+            for (row, hosts) in branch.hosts.chunks(2).enumerate() {
+                let row_y = y + row * ROW_STEP;
+                tail = row_y + 24;
+                branch_tick(out, rail, tail)?;
+                for (column, (host, conflicting)) in hosts.iter().enumerate() {
+                    address_node(
+                        out,
+                        CONTENT_X + column * COLUMN_STEP,
+                        row_y,
+                        host,
+                        *conflicting,
+                    )?;
+                }
+            }
+            writeln!(out, "    </g>")?;
+        }
+        writeln!(
+            out,
+            r#"    <path class="trace" d="M{rail} {title_y}V{tail}"/>"#
+        )?;
+    }
     writeln!(out, "  </g>")
+}
+
+fn branch_tick(out: &mut impl Write, rail: usize, y: usize) -> io::Result<()> {
+    writeln!(
+        out,
+        r#"    <path class="trace" d="M{rail} {y}H{CONTENT_X}"/>"#
+    )
 }
 
 fn device_height(device: &Device<'_>) -> usize {
@@ -347,39 +383,33 @@ fn device_height(device: &Device<'_>) -> usize {
 
 fn device_node(out: &mut impl Write, y: usize, device: &Device<'_>) -> io::Result<()> {
     writeln!(out, r#"    <g class="device">"#)?;
-    let height = device_height(device) - 12;
-    let center = y + 16;
+    let width = RIGHT - CONTENT_X;
     writeln!(
         out,
-        r#"      <path class="trace" d="M{SPINE} {center}H266"/>"#
+        r#"      <rect class="device-band" x="{CONTENT_X}" y="{y}" width="{width}" height="30" rx="6"/>"#
     )?;
-    writeln!(
-        out,
-        r#"      <rect class="device-band" x="266" y="{y}" width="716" height="{height}" rx="12"/>"#
-    )?;
-    let count = device.hosts.len();
-    let noun = if count == 1 { "address" } else { "addresses" };
     label(
         out,
-        NODE_X + 5,
-        y + 23,
-        "mono ip",
-        format_args!("{} · {count} {noun}", device.identity),
+        CONTENT_X + 14,
+        y + 20,
+        "mono port",
+        format_args!("{} · {} addresses", device.identity, device.hosts.len()),
     )?;
-    for (row, hosts) in device.hosts.chunks(2).enumerate() {
-        address_row(out, y + DEVICE_HEADER + row * ROW_STEP, hosts)?;
+    for (index, host) in device.hosts.iter().enumerate() {
+        let x = CONTENT_X + index % 2 * COLUMN_STEP;
+        let row = y + DEVICE_HEADER + index / 2 * ROW_STEP;
+        address_node(out, x, row, host, false)?;
     }
     writeln!(out, "    </g>")
 }
 
-fn address_row(out: &mut impl Write, y: usize, hosts: &[&Host]) -> io::Result<()> {
-    for (column, host) in hosts.iter().enumerate() {
-        address_node(out, NODE_X + column * COLUMN_STEP, y, host)?;
-    }
-    Ok(())
-}
-
-fn address_node(out: &mut impl Write, x: usize, y: usize, host: &Host) -> io::Result<()> {
+fn address_node(
+    out: &mut impl Write,
+    x: usize,
+    y: usize,
+    host: &Host,
+    conflicting: bool,
+) -> io::Result<()> {
     let obs = &host.observations;
     let lease = obs.dhcp_leases.first();
     writeln!(out, r#"    <g class="address">"#)?;
@@ -435,29 +465,101 @@ fn address_node(out: &mut impl Write, x: usize, y: usize, host: &Host) -> io::Re
 
     writeln!(
         out,
-        r#"      <rect class="panel" x="{x}" y="{y}" width="{NODE_WIDTH}" height="102" rx="12"/>"#
+        r#"      <rect class="panel" x="{x}" y="{y}" width="{NODE_WIDTH}" height="{NODE_HEIGHT}" rx="12"/>"#
     )?;
     writeln!(
         out,
         r#"      <circle class="{}" cx="{}" cy="{}" r="4"/>"#,
         if obs.icmp_echo_reply {
             "echo"
+        } else if obs.tcp_connect_succeeded {
+            "accepted"
         } else {
             "observed"
         },
         x + 17,
-        y + 23
+        y + 20
     )?;
-    label(out, x + 30, y + 28, "mono ip", format_args!("{}", host.ip))?;
+    label(out, x + 30, y + 25, "mono ip", format_args!("{}", host.ip))?;
+    let left = x + 14;
+    let right = x + NODE_WIDTH - 14;
+    let hostname = obs
+        .mdns_services
+        .first()
+        .map(|service| service.hostname.as_str())
+        .or_else(|| lease.and_then(|lease| lease.hostname.as_deref()));
+    if let Some(hostname) = hostname {
+        label(
+            out,
+            left,
+            y + 45,
+            "meta",
+            format_args!("{}", short(hostname, 28)),
+        )?;
+    } else if let Some(hint) = obs.fingerprints.first() {
+        label(out, left, y + 45, "meta", format_args!("{}", hint.label))?;
+    }
+    if conflicting {
+        label(
+            out,
+            left,
+            y + 63,
+            "meta conflict",
+            format_args!("Conflicting MAC evidence"),
+        )?;
+    } else if let Some(neighbor) = obs.neighbor_cache.first() {
+        let extra = if obs.neighbor_cache.len() > 1 {
+            " + more"
+        } else {
+            ""
+        };
+        label(
+            out,
+            left,
+            y + 63,
+            "mono",
+            format_args!("MAC {}{extra}", neighbor.mac),
+        )?;
+    } else if let Some(address) = &obs.configured_address {
+        label(
+            out,
+            left,
+            y + 63,
+            "meta",
+            format_args!("Configured /{}", address.prefix_len),
+        )?;
+    } else if let Some(mac) = lease.and_then(|lease| lease.mac.as_deref()) {
+        label(out, left, y + 63, "mono", format_args!("Lease MAC {mac}"))?;
+    } else {
+        label(out, left, y + 63, "meta", format_args!("MAC not observed"))?;
+    }
+    if let Some((service, port)) = obs
+        .mdns_services
+        .iter()
+        .find_map(|service| service.port.map(|port| (service, port)))
+    {
+        let extra = if obs.mdns_services.len() > 1 {
+            " + more"
+        } else {
+            ""
+        };
+        label(
+            out,
+            right,
+            y + 63,
+            "meta end",
+            format_args!("Advertised {}/{port}{extra}", service.transport),
+        )?;
+    }
     let mut evidence = [""; 6];
     let mut count = 0;
     for (present, source) in [
-        (obs.configured_address.is_some(), "Local"),
         (obs.icmp_echo_reply, "Echo reply"),
-        (!obs.neighbor_cache.is_empty(), "ARP/NDP cache"),
-        (!obs.mdns_services.is_empty(), "mDNS"),
         (obs.tcp_connect_succeeded, "TCP open"),
+        (obs.configured_address.is_some(), "Local"),
+        (!obs.neighbor_cache.is_empty(), "ARP/NDP cache"),
         (!obs.dhcp_leases.is_empty(), "DHCP lease"),
+        (!obs.mdns_services.is_empty(), "mDNS"),
     ] {
         if present {
             evidence[count] = source;
@@ -466,88 +568,16 @@ fn address_node(out: &mut impl Write, x: usize, y: usize, host: &Host) -> io::Re
     }
     label(
         out,
-        x + 14,
-        y + 50,
+        left,
+        y + 82,
         "meta",
         format_args!("{}", Listed(&evidence[..count])),
     )?;
-    if let Some(neighbor) = obs.neighbor_cache.first() {
-        label(
-            out,
-            x + 14,
-            y + 70,
-            "mono",
-            format_args!(
-                "MAC {}{}",
-                neighbor.mac,
-                if obs.neighbor_cache.len() > 1 {
-                    " + more"
-                } else {
-                    ""
-                }
-            ),
-        )?;
-    } else if let Some(address) = &obs.configured_address {
-        label(
-            out,
-            x + 14,
-            y + 70,
-            "meta",
-            format_args!("Configured /{}", address.prefix_len),
-        )?;
-    } else if let Some(service) = obs.mdns_services.first() {
-        label(
-            out,
-            x + 14,
-            y + 70,
-            "mono",
-            format_args!("{}", short(&service.hostname, 38)),
-        )?;
-    } else if let Some(mac) = lease.and_then(|lease| lease.mac.as_deref()) {
-        label(out, x + 14, y + 70, "mono", format_args!("Lease MAC {mac}"))?;
-    } else {
-        label(
-            out,
-            x + 14,
-            y + 70,
-            "meta",
-            format_args!("MAC not observed"),
-        )?;
-    }
-    if let Some(service) = obs
-        .mdns_services
-        .iter()
-        .find(|service| service.port.is_some())
-    {
-        let port = service.port.unwrap();
-        let extra = if obs.mdns_services.len() > 1 {
-            " + more"
-        } else {
-            ""
-        };
-        label(
-            out,
-            x + 14,
-            y + 89,
-            "meta",
-            format_args!("Advertised {}/{port}{extra}", service.transport),
-        )?;
-    } else if let Some(hint) = obs.fingerprints.first() {
-        label(out, x + 14, y + 89, "meta", format_args!("{}", hint.label))?;
-    } else if let Some(hostname) = lease.and_then(|lease| lease.hostname.as_deref()) {
-        label(
-            out,
-            x + 14,
-            y + 89,
-            "mono",
-            format_args!("{}", short(hostname, 38)),
-        )?;
-    }
     writeln!(out, "    </g>")
 }
 
 fn scan_section(out: &mut impl Write, y: usize, scan: &PortScan) -> io::Result<()> {
-    writeln!(out, r#"  <path class="trace" d="M{LEFT} {y}H972"/>"#)?;
+    writeln!(out, r#"  <path class="trace" d="M{LEFT} {y}H{RIGHT}"/>"#)?;
     label(out, LEFT, y + 32, "section", format_args!("TCP port scan"))?;
     label(
         out,
@@ -580,7 +610,7 @@ fn batch_scan_section(
     y: usize,
     batch: &DiscoveredPortScans,
 ) -> io::Result<()> {
-    writeln!(out, r#"  <path class="trace" d="M{LEFT} {y}H972"/>"#)?;
+    writeln!(out, r#"  <path class="trace" d="M{LEFT} {y}H{RIGHT}"/>"#)?;
     label(
         out,
         LEFT,
@@ -675,7 +705,7 @@ fn scan_ports(
 }
 
 fn socket_section(out: &mut impl Write, y: usize, inventory: &Inventory) -> io::Result<()> {
-    writeln!(out, r#"  <path class="trace" d="M{LEFT} {y}H972"/>"#)?;
+    writeln!(out, r#"  <path class="trace" d="M{LEFT} {y}H{RIGHT}"/>"#)?;
     label(
         out,
         LEFT,
