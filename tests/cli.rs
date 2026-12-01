@@ -244,9 +244,18 @@ esac
     assert!(!rejected.status.success());
     assert!(String::from_utf8_lossy(&rejected.stderr).contains("ARP-capable interface"));
 
-    let args = ["--discover", "en0", "--scan-discovered-ports"];
+    let leases = cmds.0.join("scan.leases");
+    fs::write(&leases, "1770000000 02:00:00:00:00:05 192.168.1.5 lease-only *\n1770000000 02:00:00:00:00:04 192.168.1.4 observed *\n").unwrap();
+    let args = [
+        "--discover",
+        "en0",
+        "--scan-discovered-ports",
+        "--dhcp-leases",
+        "en0",
+        leases.to_str().unwrap(),
+    ];
     let batch: Value =
-        serde_json::from_slice(&cmds.success(&[args[0], args[1], args[2], "--json"])).unwrap();
+        serde_json::from_slice(&cmds.success(&[&args[..], &["--json"]].concat())).unwrap();
     let targets = batch["discovered_port_scans"]["targets"]
         .as_array()
         .unwrap();
@@ -265,6 +274,10 @@ esac
         ]
     );
     assert!(targets.iter().all(|target| target["status"] == "skipped"));
+    let merged_hosts = batch["hosts"].as_array().unwrap();
+    assert!(merged_hosts.iter().any(|host| host["interface"] == "en0"
+        && host["ip"] == "192.168.1.5"
+        && host["dhcp_leases"][0]["hostname"] == "lease-only"));
     assert!(
         targets[2]["reason"]
             .as_str()
@@ -358,4 +371,94 @@ fn rejects_invalid_tcp_port_selections_before_network_access() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(stderr.contains(expected), "{list:?}: {stderr}");
     }
+}
+
+#[test]
+fn imports_dnsmasq_leases_without_probes_and_preserves_scope() {
+    let cmds = Fixture::new("leases");
+    cmds.script("ip", r#"
+case "$*" in
+  '-j -d address show') printf '%s\n' '[
+    {"ifindex":2,"ifname":"en0","link_type":"ether"},
+    {"ifindex":3,"ifname":"en1","link_type":"ether"}
+  ]' ;;
+  '-j neighbor show') printf '%s\n' '[{"dst":"192.168.1.20","dev":"en0","lladdr":"02:00:00:00:00:99","state":["STALE"]}]' ;;
+  *) exit 4 ;;
+esac
+"#);
+    cmds.script("ss", "exit 0");
+    let first = cmds.0.join("first.leases");
+    fs::write(&first, "\n1 AA:00:00:00:00:20 192.168.1.20 office&lab *\n0 02:00:00:00:00:21 192.168.1.21 * *\nduid 00:01\n1900000000 T42 fd00::30 workshop 00:01\nvendorclass fd00::30 00\nagent-info 192.168.1.20 00\n").unwrap();
+    let second = cmds.0.join("second.leases");
+    fs::write(
+        &second,
+        "1900000000 02:00:00:00:00:40 192.168.1.20 guest *\n",
+    )
+    .unwrap();
+    let args = [
+        "--dhcp-leases",
+        "en0",
+        first.to_str().unwrap(),
+        "--dhcp-leases",
+        "en1",
+        second.to_str().unwrap(),
+    ];
+    let json: Value =
+        serde_json::from_slice(&cmds.success(&[&args[..], &["--json"]].concat())).unwrap();
+    assert!(json["active_discovery"].is_null() && json["port_scan"].is_null());
+    let hosts = json["hosts"].as_array().unwrap();
+    assert_eq!(hosts.len(), 4);
+    let host = |interface: &str, ip: &str| {
+        hosts
+            .iter()
+            .find(|host| host["interface"] == interface && host["ip"] == ip)
+            .unwrap()
+    };
+    let office = host("en0", "192.168.1.20");
+    assert_eq!(office["neighbor_cache"][0]["mac"], "02:00:00:00:00:99");
+    assert_eq!(
+        office["dhcp_leases"],
+        serde_json::json!([{
+            "mac": "aa:00:00:00:00:20", "hostname": "office&lab", "expires_at_unix": 1
+        }])
+    );
+    assert_eq!(
+        host("en1", "192.168.1.20")["dhcp_leases"][0]["hostname"],
+        "guest"
+    );
+    assert_eq!(
+        host("en0", "fd00::30")["dhcp_leases"],
+        serde_json::json!([{
+            "mac": null, "hostname": "workshop", "expires_at_unix": 1900000000
+        }])
+    );
+    let unnamed = host("en0", "192.168.1.21");
+    assert_eq!(unnamed["icmp_echo_reply"], false);
+    assert_eq!(unnamed["tcp_connect_succeeded"], false);
+    assert_eq!(
+        unnamed["dhcp_leases"],
+        serde_json::json!([{
+            "mac": "02:00:00:00:00:21", "hostname": null, "expires_at_unix": null
+        }])
+    );
+
+    let text = String::from_utf8(cmds.success(&args)).unwrap();
+    assert!(text.contains("DHCP lease · hostname office&lab"));
+    let svg = String::from_utf8(cmds.success(&[&args[..], &["--svg"]].concat())).unwrap();
+    assert!(svg.contains("office&amp;lab") && svg.contains(">Lease MAC 02:00:00:00:00:21<"));
+
+    let unknown = cmds.run(&["--dhcp-leases", "wrong0", first.to_str().unwrap()]);
+    assert!(
+        !unknown.status.success()
+            && String::from_utf8_lossy(&unknown.stderr)
+                .contains("no such interface for DHCP leases")
+    );
+    fs::write(
+        &first,
+        "\n1770000000 zz:00:00:00:00:20 192.168.1.20 office *\n",
+    )
+    .unwrap();
+    let malformed = cmds.run(&args);
+    assert!(!malformed.status.success() && malformed.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&malformed.stderr).contains("line 2: invalid Ethernet MAC"));
 }
