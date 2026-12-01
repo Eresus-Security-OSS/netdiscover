@@ -3,15 +3,9 @@ use std::{
     io::{self, Write},
 };
 
-use crate::inventory::Inventory;
+use super::Report;
 
-use super::{Device, GroupedReport};
-
-pub(super) fn write(
-    inventory: &Inventory,
-    devices: Option<&[Device<'_>]>,
-    mut out: impl Write,
-) -> Result<(), Box<dyn Error>> {
+pub(super) fn write(report: &Report<'_>, mut out: impl Write) -> Result<(), Box<dyn Error>> {
     let (head, body) = include_str!("html/map.html")
         .split_once("</head>")
         .expect("HTML map template has a head");
@@ -26,12 +20,7 @@ pub(super) fn write(
         out,
         r#"<script type="application/json" id="inventory-data">"#
     )?;
-    let script = JsonScript(&mut out);
-    if let Some(devices) = devices {
-        serde_json::to_writer(script, &GroupedReport { inventory, devices })?;
-    } else {
-        serde_json::to_writer(script, inventory)?;
-    }
+    serde_json::to_writer(JsonScript(&mut out), report)?;
     writeln!(
         out,
         "\n</script>\n<script>{}</script>\n</body>\n</html>",

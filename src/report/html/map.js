@@ -6,6 +6,9 @@
   const key = (iface, ip) => `${iface}\0${ip}`;
   const readable = value => String(value).replace(/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/gu, '\ufffd');
   const count = (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
+  const vendors = data.mac_vendor_hints ?? {};
+  const vendorHint = mac => mac && Object.hasOwn(vendors, mac) ? `vendor hint: ${vendors[mac]}` : null;
+  const macDetails = mac => [`MAC ${mac}`, vendorHint(mac)].filter(Boolean).join(' · ');
 
   function node(tag, className, text) {
     const el = document.createElement(tag);
@@ -29,6 +32,7 @@
   const interfaceFilter = byId('interface');
   const serviceFilter = byId('service');
   const search = byId('search');
+  if (Object.keys(vendors).length) search.placeholder = 'IP, MAC, name, or vendor';
   const reset = byId('reset');
   const choices = new Map();
   const hosts = new Map();
@@ -57,7 +61,8 @@
       choices.set(id, `Checked open · TCP ${port.port} (${port.possible_service})`);
       services.add(id);
     }
-    const searchable = [host.ip, host.interface, ...macs, ...names].map(value => readable(value).toLowerCase());
+    const vendorNames = macs.flatMap(mac => Object.hasOwn(vendors, mac) ? [vendors[mac]] : []);
+    const searchable = [host.ip, host.interface, ...macs, ...names, ...vendorNames].map(value => readable(value).toLowerCase());
     hosts.set(id, { host, check, leases, macs, names, services, searchable, localMac: host.configured_address ? link?.mac : null });
   }
 
@@ -88,16 +93,16 @@
     const add = text => evidence.append(node('li', '', text));
     if (host.configured_address) {
       const address = host.configured_address;
-      add(`Configured locally /${address.prefix_len} · scope ${address.scope}${localMac ? ` · MAC ${localMac}` : ''}`);
+      add(`Configured locally /${address.prefix_len} · scope ${address.scope}${localMac ? ` · ${macDetails(localMac)}` : ''}`);
     }
     if (host.icmp_echo_reply) add('ICMP echo reply');
     if (host.tcp_connect_succeeded) add('TCP connection accepted');
     for (const neighbor of host.neighbor_cache) {
-      add(`ARP/NDP cache · MAC ${neighbor.mac}${neighbor.states.length ? ` · ${neighbor.states.join(', ')}` : ''}`);
+      add(`ARP/NDP cache · ${macDetails(neighbor.mac)}${neighbor.states.length ? ` · ${neighbor.states.join(', ')}` : ''}`);
     }
     for (const lease of leases) {
       const expiry = lease.expires_at_unix === null ? 'no expiry' : `expires at Unix time ${lease.expires_at_unix}`;
-      add(['DHCP lease', lease.hostname, lease.mac && `MAC ${lease.mac}`, expiry].filter(Boolean).join(' · '));
+      add(['DHCP lease', lease.hostname, lease.mac && macDetails(lease.mac), expiry].filter(Boolean).join(' · '));
     }
     for (const service of host.mdns_services) {
       const port = service.port === null ? '' : ` · ${service.transport}/${service.port}`;
@@ -129,7 +134,7 @@
     main.append(title, badge);
     const conflict = group?.mac_status === 'conflicting' || (!group && first.macs.length > 1);
     const identity = group?.mac ?? (!group && first.macs.length === 1 ? first.macs[0] : null);
-    const secondary = [name && first.host.ip, members.length > 1 && count(members.length, 'address', 'addresses'), identity].filter(Boolean);
+    const secondary = [name && first.host.ip, members.length > 1 && count(members.length, 'address', 'addresses'), identity, vendorHint(identity)].filter(Boolean);
     if (conflict) secondary.push('Conflicting MAC evidence');
     if (secondary.length) main.append(node('span', `summary-secondary${conflict ? ' warning' : ''}`, secondary.join(' · ')));
     summary.append(main);
@@ -176,7 +181,7 @@
     const content = node('div', 'lane-body');
     const link = Object.hasOwn(data.interfaces, iface) ? data.interfaces[iface] : null;
     const metadata = link
-      ? [`Interface #${link.index}`, link.kind, link.vlan_id !== null && `VLAN ${link.vlan_id}`, link.master && `master ${link.master}`, link.mac].filter(Boolean).join(' · ')
+      ? [`Interface #${link.index}`, link.kind, link.vlan_id !== null && `VLAN ${link.vlan_id}`, link.master && `master ${link.master}`, link.mac, vendorHint(link.mac)].filter(Boolean).join(' · ')
       : 'Interface reported by an observation source';
     for (const item of rows) content.append(item.row);
     if (!rows.length) content.append(node('p', 'notice', 'No addresses observed on this interface.'));

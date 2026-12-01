@@ -1,5 +1,6 @@
 mod discovery;
 mod inventory;
+mod mac_vendors;
 mod port_scan;
 mod report;
 
@@ -12,6 +13,7 @@ Usage: netdiscover [--json | --svg | --html] [--group-devices] [--discover IFACE
                    [--scan-ports IFACE IP | --scan-discovered-ports]
                    [--ports LIST]
                    [--dhcp-leases IFACE FILE]...
+                   [--mac-vendors FILE]
        netdiscover --diff OLD.json NEW.json [--json]
 
 Snapshot local Linux interfaces, the ARP/NDP cache, and TCP/UDP socket bindings.
@@ -43,6 +45,8 @@ Requires ip and ss from iproute2. The default does not send probes.
   --dhcp-leases IFACE FILE
                 Import dnsmasq leases for an interface. Repeat for more files.
                 Imported leases do not trigger probes or prove reachability.
+  --mac-vendors FILE
+                Use a local Wireshark manuf table for MAC vendor hints.
   --diff OLD.json NEW.json
                 Compare saved inventories offline. Output text or --json.
   -h, --help    Show this help
@@ -57,6 +61,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     let mut scan_discovered = false;
     let mut ports = None;
     let mut leases = Vec::new();
+    let mut vendors = None;
     let mut diff = None;
     let mut args = env::args_os().skip(1);
     while let Some(arg) = args.next() {
@@ -129,6 +134,17 @@ fn run() -> Result<(), Box<dyn Error>> {
                 leases.push((interface, std::path::PathBuf::from(path)));
                 continue;
             }
+            Some("--mac-vendors") => {
+                if vendors.is_some() {
+                    return Err("select one file with --mac-vendors".into());
+                }
+                let path = args
+                    .next()
+                    .filter(|arg| !arg.is_empty() && !arg.to_string_lossy().starts_with("--"))
+                    .ok_or("--mac-vendors requires a Wireshark manuf file")?;
+                vendors = Some(std::path::PathBuf::from(path));
+                continue;
+            }
             Some("--diff") => {
                 if diff.is_some() {
                     return Err("provide one pair of snapshot files to --diff".into());
@@ -163,6 +179,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             || scan_discovered
             || ports.is_some()
             || !leases.is_empty()
+            || vendors.is_some()
         {
             return Err(
                 "--diff cannot be combined with inventory options; only --json is supported".into(),
@@ -181,6 +198,10 @@ fn run() -> Result<(), Box<dyn Error>> {
         return Err("--ports requires --scan-ports or --scan-discovered-ports".into());
     }
 
+    let vendors = vendors
+        .as_deref()
+        .map(mac_vendors::VendorDb::read)
+        .transpose()?;
     let inventory = inventory::collect(
         mdns,
         discover.as_deref(),
@@ -190,7 +211,13 @@ fn run() -> Result<(), Box<dyn Error>> {
         ports.as_deref().unwrap_or(port_scan::COMMON_TCP),
         &leases,
     )?;
-    report::write(&inventory, format, group_devices, io::stdout().lock())?;
+    report::write(
+        &inventory,
+        format,
+        group_devices,
+        vendors.as_ref(),
+        io::stdout().lock(),
+    )?;
     Ok(())
 }
 
