@@ -629,10 +629,61 @@ fn compares_snapshots_offline_with_scoped_devices_and_exact_port_coverage() {
         String::from_utf8(same).unwrap().trim(),
         "No changes in address, device, or open TCP port observations."
     );
-    let incompatible = cmds.run(&[&paths[..], &["--svg"]].concat());
-    assert!(!incompatible.status.success() && incompatible.stdout.is_empty());
+    for format in ["--svg", "--html"] {
+        let incompatible = cmds.run(&[&paths[..], &[format]].concat());
+        assert!(!incompatible.status.success() && incompatible.stdout.is_empty());
+    }
     fs::write(&after, "{\"not-a-snapshot\":true}").unwrap();
     let invalid = cmds.run(&paths);
     assert!(!invalid.status.success() && invalid.stdout.is_empty());
     assert!(String::from_utf8_lossy(&invalid.stderr).contains("after.json"));
+}
+
+#[test]
+fn html_export_preserves_inventory_and_cannot_inject_markup() {
+    let cmds = Fixture::new("html");
+    cmds.script(
+        "ip",
+        r#"
+case "$*" in
+  '-j -d address show') printf '%s\n' '[{"ifindex":2,"ifname":"en0","link_type":"ether"}]' ;;
+  '-j neighbor show') printf '%s\n' '[]' ;;
+  *) exit 4 ;;
+esac
+"#,
+    );
+    cmds.script("ss", "exit 0");
+    let leases = cmds.0.join("html.leases");
+    let hostname = "</ScRiPt><script>window.untrusted=1</script>";
+    fs::write(
+        &leases,
+        format!("0 02:00:00:00:00:42 192.168.1.42 {hostname} *\n"),
+    )
+    .unwrap();
+    let args = [
+        "--dhcp-leases",
+        "en0",
+        leases.to_str().unwrap(),
+        "--group-devices",
+    ];
+    let html = String::from_utf8(cmds.success(&[&args[..], &["--html"]].concat())).unwrap();
+    let payload = html
+        .split_once(r#"<script type="application/json" id="inventory-data">"#)
+        .unwrap()
+        .1
+        .split_once("</script>")
+        .unwrap()
+        .0;
+    let embedded: Value = serde_json::from_str(payload).unwrap();
+    let expected: Value =
+        serde_json::from_slice(&cmds.success(&[&args[..], &["--json"]].concat())).unwrap();
+    assert_eq!(embedded, expected);
+    assert_eq!(embedded["hosts"][0]["dhcp_leases"][0]["hostname"], hostname);
+    assert!(!html.contains(hostname) && !payload.contains('<'));
+
+    for other in ["--json", "--svg"] {
+        let invalid = cmds.run(&["--html", other]);
+        assert!(!invalid.status.success() && invalid.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&invalid.stderr).contains("mutually exclusive"));
+    }
 }

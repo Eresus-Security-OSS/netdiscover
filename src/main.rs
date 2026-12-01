@@ -8,7 +8,7 @@ use std::{env, error::Error, io, net::IpAddr, process::ExitCode};
 use report::Format;
 
 const HELP: &str = "\
-Usage: netdiscover [--json | --svg] [--group-devices] [--discover IFACE] [--mdns-cache]
+Usage: netdiscover [--json | --svg | --html] [--group-devices] [--discover IFACE] [--mdns-cache]
                    [--scan-ports IFACE IP | --scan-discovered-ports]
                    [--ports LIST]
                    [--dhcp-leases IFACE FILE]...
@@ -19,6 +19,7 @@ Requires ip and ss from iproute2. The default does not send probes.
 
   --json        Write structured inventory to stdout
   --svg         Write a standalone SVG inventory to stdout
+  --html        Write an interactive, offline HTML network map to stdout
   --group-devices
                 Group addresses by interface and MAC in the report.
   --discover IFACE
@@ -62,6 +63,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         let requested = match arg.to_str() {
             Some("--json") => Format::Json,
             Some("--svg") => Format::Svg,
+            Some("--html") => Format::Html,
             Some("--group-devices") => {
                 group_devices = true;
                 continue;
@@ -147,13 +149,13 @@ fn run() -> Result<(), Box<dyn Error>> {
             _ => return Err(format!("unknown argument {arg:?}; see --help").into()),
         };
         if format != Format::Text && format != requested {
-            return Err("--json and --svg are mutually exclusive".into());
+            return Err("--json, --svg, and --html are mutually exclusive".into());
         }
         format = requested;
     }
 
     if let Some((old, new)) = diff {
-        if matches!(format, Format::Svg)
+        if matches!(format, Format::Svg | Format::Html)
             || group_devices
             || mdns
             || discover.is_some()

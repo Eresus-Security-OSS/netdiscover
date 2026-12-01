@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>Local network map · netdiscover</title>
+</head>
+<body>
+<a class="skip" href="#map">Skip to network map</a>
+<header class="cover">
+  <div class="shell cover-inner">
+    <div>
+      <h1>Local network map</h1>
+      <p id="snapshot-mode" class="cover-meta">Offline inventory snapshot</p>
+    </div>
+    <p class="cover-meta" id="snapshot-count"></p>
+  </div>
+</header>
+<div class="shell layout">
+  <aside class="sidebar" aria-labelledby="filter-title">
+    <h2 id="filter-title">Filter the map</h2>
+    <form id="filters">
+      <div class="filter-field search-field">
+        <label for="search">Search addresses or devices</label>
+        <input id="search" type="search" placeholder="IP, MAC, or hostname" autocomplete="off" spellcheck="false" disabled>
+      </div>
+      <div class="filter-field">
+        <label for="interface">Interface</label>
+        <select id="interface" disabled><option value="">All interfaces</option></select>
+      </div>
+      <div class="filter-field">
+        <label for="service">Service</label>
+        <select id="service" disabled><option value="">All services</option></select>
+      </div>
+      <button id="reset" type="button" disabled>Clear filters</button>
+    </form>
+    <dl class="legend">
+      <dt><span class="dot live" aria-hidden="true"></span> Replied</dt>
+      <dd>ICMP echo reply or accepted TCP connection.</dd>
+      <dt><span class="dot local" aria-hidden="true"></span> Local</dt>
+      <dd>Configured on the machine that made this report.</dd>
+      <dt><span class="dot indirect" aria-hidden="true"></span> Indirect</dt>
+      <dd>Cache, leases, and advertisements do not verify reachability.</dd>
+    </dl>
+  </aside>
+  <main id="map" tabindex="-1">
+    <header class="map-heading">
+      <div>
+        <h2>Observed network</h2>
+        <p>Branches show where addresses were observed, not physical links.</p>
+        <p>Cache entries, leases, and advertisements are not live replies.</p>
+      </div>
+      <p id="result-count" role="status"></p>
+    </header>
+    <noscript><p class="notice">Enable JavaScript to explore this snapshot. The file works offline.</p></noscript>
+    <p id="empty" class="notice" hidden></p>
+    <div id="lanes"></div>
+    <section id="other-checks" class="supplement" hidden>
+      <h2>TCP checks outside the map</h2>
+      <p>These checked addresses have no matching inventory entry.</p>
+      <div id="other-check-list"></div>
+    </section>
+    <details id="local-bindings" class="supplement" hidden>
+      <summary><strong>Local socket bindings</strong> <span id="binding-count" class="muted"></span></summary>
+      <p>Bindings on the machine that created this snapshot, not remote open ports.</p>
+      <div class="table-wrap">
+        <table>
+          <caption class="visually-hidden">Local TCP and UDP socket bindings</caption>
+          <thead><tr><th scope="col">Port</th><th scope="col">Bind address</th><th scope="col">Family</th><th scope="col">State</th></tr></thead>
+          <tbody id="binding-list"></tbody>
+        </table>
+      </div>
+    </details>
+  </main>
+</div>
