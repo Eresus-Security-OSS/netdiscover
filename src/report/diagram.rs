@@ -7,7 +7,7 @@ use std::{
 use crate::inventory::{Host, Interface, Inventory, Socket};
 use crate::port_scan::{DiscoveredPortScans, PortScan, ScanResult, TargetScan};
 
-use super::Visible;
+use super::{LeaseDetails, Visible};
 
 const WIDTH: usize = 1000;
 const TOP: usize = 144;
@@ -300,6 +300,7 @@ fn interface_branch(
 
 fn address_node(out: &mut impl Write, x: usize, y: usize, host: &Host) -> io::Result<()> {
     let obs = &host.observations;
+    let lease = obs.dhcp_leases.first();
     writeln!(out, r#"    <g class="address">"#)?;
     write!(
         out,
@@ -326,6 +327,9 @@ fn address_node(out: &mut impl Write, x: usize, y: usize, host: &Host) -> io::Re
         for state in &neighbor.states {
             write!(out, " {}", Xml(Visible(state)))?;
         }
+    }
+    for lease in &obs.dhcp_leases {
+        write!(out, "\n{}", Xml(LeaseDetails(lease)))?;
     }
     for service in &obs.mdns_services {
         write!(
@@ -364,7 +368,7 @@ fn address_node(out: &mut impl Write, x: usize, y: usize, host: &Host) -> io::Re
         y + 23
     )?;
     label(out, x + 30, y + 28, "mono ip", format_args!("{}", host.ip))?;
-    let mut evidence = [""; 5];
+    let mut evidence = [""; 6];
     let mut count = 0;
     for (present, source) in [
         (obs.configured_address.is_some(), "Local"),
@@ -372,6 +376,7 @@ fn address_node(out: &mut impl Write, x: usize, y: usize, host: &Host) -> io::Re
         (!obs.neighbor_cache.is_empty(), "ARP/NDP cache"),
         (!obs.mdns_services.is_empty(), "mDNS"),
         (obs.tcp_connect_succeeded, "TCP open"),
+        (!obs.dhcp_leases.is_empty(), "DHCP lease"),
     ] {
         if present {
             evidence[count] = source;
@@ -417,6 +422,8 @@ fn address_node(out: &mut impl Write, x: usize, y: usize, host: &Host) -> io::Re
             "mono",
             format_args!("{}", short(&service.hostname, 38)),
         )?;
+    } else if let Some(mac) = lease.and_then(|lease| lease.mac.as_deref()) {
+        label(out, x + 14, y + 70, "mono", format_args!("Lease MAC {mac}"))?;
     } else {
         label(
             out,
@@ -446,6 +453,14 @@ fn address_node(out: &mut impl Write, x: usize, y: usize, host: &Host) -> io::Re
         )?;
     } else if let Some(hint) = obs.fingerprints.first() {
         label(out, x + 14, y + 89, "meta", format_args!("{}", hint.label))?;
+    } else if let Some(hostname) = lease.and_then(|lease| lease.hostname.as_deref()) {
+        label(
+            out,
+            x + 14,
+            y + 89,
+            "mono",
+            format_args!("{}", short(hostname, 38)),
+        )?;
     }
     writeln!(out, "    </g>")
 }

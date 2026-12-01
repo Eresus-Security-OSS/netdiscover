@@ -1,7 +1,10 @@
+mod leases;
+
 use std::{
     collections::{BTreeMap, BTreeSet},
     error::Error,
     net::IpAddr,
+    path::PathBuf,
     process::Command,
 };
 
@@ -10,6 +13,8 @@ use serde_json::Value;
 
 use crate::discovery::{self, Discovery};
 use crate::port_scan::{self, DiscoveredPortScans, PortScan, TargetScan};
+
+pub(crate) use leases::Lease;
 
 type Result<T, E = Box<dyn Error>> = std::result::Result<T, E>;
 
@@ -50,6 +55,8 @@ pub(crate) struct Observations {
     pub neighbor_cache: BTreeSet<Neighbor>,
     pub mdns_services: BTreeSet<Service>,
     pub fingerprints: BTreeSet<Fingerprint>,
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub dhcp_leases: BTreeSet<Lease>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -365,6 +372,7 @@ pub(crate) fn collect(
     scan_target: Option<(&str, IpAddr)>,
     scan_discovered: bool,
     ports: &[(u16, &'static str)],
+    lease_files: &[(String, PathBuf)],
 ) -> Result<Inventory> {
     if !cfg!(target_os = "linux") {
         return Err("netdiscover requires Linux".into());
@@ -373,6 +381,12 @@ pub(crate) fn collect(
     let mut interfaces = BTreeMap::new();
     let mut hosts = BTreeMap::<(String, IpAddr), Observations>::new();
     let rows = ip_rows::<InterfaceRow>(&["-j", "-d", "address", "show"])?;
+    for (interface, path) in lease_files {
+        if !rows.iter().any(|row| row.ifname == *interface) {
+            return Err(format!("no such interface for DHCP leases: {interface:?}").into());
+        }
+        leases::import(path, interface, &mut hosts)?;
+    }
     let scan_target = scan_target
         .map(|(interface, ip)| -> Result<_> {
             let link = probe_link(&rows, interface)?;
@@ -483,9 +497,15 @@ pub(crate) fn collect(
         let link =
             discovery_link.ok_or("scanning discovered ports requires an active interface")?;
         let candidates: Vec<_> = hosts
-            .keys()
-            .filter(|(interface, ip)| *interface == link.ifname && !local.contains(ip))
-            .map(|(_, ip)| *ip)
+            .iter()
+            .filter(|((interface, ip), host)| {
+                *interface == link.ifname
+                    && !local.contains(ip)
+                    && (host.icmp_echo_reply
+                        || !host.neighbor_cache.is_empty()
+                        || !host.mdns_services.is_empty())
+            })
+            .map(|((_, ip), _)| *ip)
             .collect();
         let scans =
             port_scan::scan_discovered(&link.ifname, link.ifindex, &candidates, ports, |ip| {
