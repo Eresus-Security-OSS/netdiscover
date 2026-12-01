@@ -1,0 +1,361 @@
+#![cfg(target_os = "linux")]
+
+use std::{
+    fs::{self, DirBuilder},
+    os::unix::fs::{DirBuilderExt, PermissionsExt},
+    path::PathBuf,
+    process::{Command, Output},
+};
+
+use serde_json::Value;
+
+struct Fixture(PathBuf);
+
+impl Fixture {
+    fn new(label: &str) -> Self {
+        let dir =
+            std::env::temp_dir().join(format!("netdiscover-cli-{}-{label}", std::process::id()));
+        DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        Self(dir)
+    }
+
+    fn script(&self, name: &str, body: &str) {
+        let path = self.0.join(name);
+        fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        Command::new(env!("CARGO_BIN_EXE_netdiscover"))
+            .env("PATH", &self.0)
+            .args(args)
+            .output()
+            .unwrap()
+    }
+
+    fn success(&self, args: &[&str]) -> Vec<u8> {
+        let output = self.run(args);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output.stdout
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn keeps_link_scope_and_distinguishes_advertisements_from_local_listeners() {
+    let cmds = Fixture::new("inventory");
+    cmds.script("ip", r#"
+case "$*" in
+  '-j -d address show') printf '%s\n' '[
+    {"ifindex": 2, "ifname": "en0", "link_type": "ether", "address": "02:00:00:00:00:20", "addr_info": [
+      {"local": "192.168.1.2", "prefixlen": 24, "scope": "global"},
+      {"local": "fe80::2", "prefixlen": 64, "scope": "link"}]},
+    {"ifindex": 3, "ifname": "vlan3", "master": "vrf0", "linkinfo": {"info_kind": "vlan", "info_data": {"id": 3}}}
+  ]' ;;
+  '-j neighbor show') printf '%s\n' '[
+    {"dst": "fe80::42", "dev": "en0", "lladdr": "02:00:00:00:00:42", "state": ["STALE"]},
+    {"dst": "fe80::42", "dev": "vlan3", "lladdr": "02:00:00:00:00:43", "state": ["REACHABLE"]},
+    {"dst": "192.168.1.4", "dev": "en0", "state": ["INCOMPLETE"]},
+    {"dst": "192.168.1.5", "dev": "en0", "lladdr": "02:00:00:00:00:45", "proxy": null},
+    {"dst": "192.168.1.6", "dev": "en0", "lladdr": "02:00:00:00:00:46", "state": ["FAILED"]}
+  ]' ;;
+  *) exit 4 ;;
+esac
+"#);
+    cmds.script(
+        "ss",
+        r#"
+case "$*" in
+  '-H -lntu -4') printf '%s\n' 'udp UNCONN 0 0 0.0.0.0:5353 0.0.0.0:*' ;;
+  '-H -lntu -6') printf '%s\n' 'tcp LISTEN 0 128 [fe80::2%en0]:8443 [::]:*' ;;
+  *) exit 4 ;;
+esac
+"#,
+    );
+    cmds.script(
+        "avahi-browse",
+        r#"
+printf '%s\n' \
+  '+;en0;IPv4;unresolved;_ipp._tcp;local' \
+  '=;en0;IPv6;Lab\032\060x\062\038\010\027;_ipp._tcp;local;print.local;fe80::42;631;"data=1;2"' \
+  '=;en0;IPv6;Lab\032\060x\062\038\010\027;_ipp._tcp;local;print.local;fe80::42;631;"data=1;2"' \
+  '=;vlan3;IPv4;Just\032Seen;_airplay._tcp;local;tv.local;192.168.2.20;7000;'
+"#,
+    );
+
+    let json: Value = serde_json::from_slice(&cmds.success(&["--json", "--mdns-cache"])).unwrap();
+    assert_eq!(json["interfaces"]["en0"]["mac"], "02:00:00:00:00:20");
+    assert_eq!(json["interfaces"]["vlan3"]["master"], "vrf0");
+    assert_eq!(json["interfaces"]["vlan3"]["vlan_id"], 3);
+    let hosts = json["hosts"].as_array().unwrap();
+    assert_eq!(hosts.len(), 5, "{hosts:?}");
+    let host = |interface: &str, ip: &str| {
+        hosts
+            .iter()
+            .find(|row| row["interface"] == interface && row["ip"] == ip)
+            .unwrap()
+    };
+    let print = host("en0", "fe80::42");
+    assert_eq!(print["neighbor_cache"][0]["mac"], "02:00:00:00:00:42");
+    assert_eq!(print["neighbor_cache"][0]["states"][0], "STALE");
+    assert_eq!(print["mdns_services"].as_array().unwrap().len(), 1);
+    assert_eq!(print["mdns_services"][0]["port"], 631);
+    assert_eq!(print["mdns_services"][0]["instance"], "Lab <x>&\n\x1b");
+    assert_eq!(print["fingerprints"][0]["label"], "IPP print endpoint");
+    assert_eq!(print["fingerprints"][0]["kind"], "device_hint");
+    assert_eq!(
+        host("vlan3", "fe80::42")["neighbor_cache"][0]["mac"],
+        "02:00:00:00:00:43"
+    );
+    assert_eq!(
+        host("vlan3", "fe80::42")["mdns_services"],
+        serde_json::json!([])
+    );
+    assert_eq!(
+        host("vlan3", "192.168.2.20")["configured_address"],
+        Value::Null
+    );
+    assert_eq!(
+        host("en0", "192.168.1.2")["fingerprints"][0]["label"],
+        "Linux kernel"
+    );
+    assert_eq!(
+        json["local_sockets"],
+        serde_json::json!([
+            {"family": "ipv4", "transport": "udp", "state": "unconnected", "bind_address": "0.0.0.0", "port": 5353},
+            {"family": "ipv6", "transport": "tcp", "state": "listen", "bind_address": "fe80::2%en0", "port": 8443}
+        ])
+    );
+
+    let svg = String::from_utf8(cmds.success(&["--svg", "--mdns-cache"])).unwrap();
+    assert!(svg.starts_with("<svg ") && svg.ends_with("</svg>\n"));
+    assert!(svg.contains("Lab &lt;x&gt;&amp;") && !svg.contains('\x1b'));
+    assert!(svg.contains("tcp/8443") && svg.contains("tcp/631"));
+    let mut branches = svg.split(r#"<g class="interface">"#).skip(1);
+    let en0 = branches.next().unwrap();
+    let vlan3 = branches.next().unwrap();
+    assert!(en0.contains("<title>Interface en0") && en0.contains("<title>fe80::42 on en0"));
+    assert!(vlan3.contains("<title>Interface vlan3") && vlan3.contains("<title>fe80::42 on vlan3"));
+    assert!(en0.contains(r#"<path class="trace""#) && vlan3.contains(r#"<path class="trace""#));
+    assert!(en0.contains("Advertised tcp/631") && !vlan3.contains("tcp/631"));
+    assert!(svg.contains("Branches show observation scope, not physical links."));
+    assert!(svg.find("Local socket bindings").unwrap() > svg.find("192.168.2.20").unwrap());
+
+    cmds.script("avahi-browse", "exit 5");
+    let text = String::from_utf8(cmds.success(&[])).unwrap();
+    assert!(text.contains("mDNS not collected") && !text.contains("tcp/631"));
+    let invalid = cmds.run(&["--json", "--svg"]);
+    assert!(!invalid.status.success() && invalid.stdout.is_empty());
+}
+
+#[test]
+fn discovers_arp_only_and_echo_hosts_but_does_not_probe_outside_the_lan() {
+    let cmds = Fixture::new("discovery");
+    cmds.script(
+        "ip",
+        r#"
+case "$*" in
+  '-j -d address show') printf '%s\n' '[
+    {"ifindex":2, "ifname":"en0", "link_type":"ether", "flags":["UP","BROADCAST"], "addr_info":[
+      {"local":"192.168.1.2","prefixlen":29,"scope":"global"},
+      {"local":"192.168.1.3","prefixlen":29,"scope":"global"},
+      {"local":"192.0.2.3","prefixlen":29,"scope":"global"},
+      {"local":"10.0.0.3","prefixlen":16,"scope":"global"},
+      {"local":"fe80::2","prefixlen":64,"scope":"link"}]},
+    {"ifindex":3, "ifname":"tun0", "link_type":"none", "flags":["UP","NOARP"], "addr_info":[]},
+    {"ifindex":4, "ifname":"en1", "link_type":"ether", "flags":["BROADCAST"], "addr_info":[]}
+  ]' ;;
+  '-j neighbor show')
+    if [ -f "${0%/*}/probe-completed" ]; then
+      printf '%s\n' '[
+        {"dst":"192.168.1.4","dev":"en0","lladdr":"02:00:00:00:00:04","state":["REACHABLE"]},
+        {"dst":"192.168.1.1","dev":"en0","lladdr":"02:00:00:00:00:01","state":["STALE"]},
+        {"dst":"192.168.1.6","dev":"tun0","lladdr":"02:00:00:00:00:06","state":["STALE"]},
+        {"dst":"203.0.113.10","dev":"en0","lladdr":"02:00:00:00:00:10","state":["STALE"]}
+      ]'
+    else
+      printf '%s\n' '[]'
+    fi ;;
+  '-j -4 route get '*|'-j -6 route get '*) printf '%s\n' '[{"dev":"tun0"}]' ;;
+  *) exit 4 ;;
+esac
+"#,
+    );
+    cmds.script("ss", "exit 0");
+    cmds.script("ping", r#"
+case "$*" in
+  '-n -I en0 -4 -r -t 1 -C -c 1 -w 1 -W 0.6 -q 192.168.1.1') exit 0 ;;
+  '-n -I en0 -4 -r -t 1 -C -c 1 -w 1 -W 0.6 -q 192.168.1.4')
+    : > "${0%/*}/probe-completed"
+    exit 1 ;;
+  '-n -I en0 -4 -r -t 1 -C -c 1 -w 1 -W 0.6 -q 192.168.1.5'|'-n -I en0 -4 -r -t 1 -C -c 1 -w 1 -W 0.6 -q 192.168.1.6')
+    exit 1 ;;
+  '-n -I en0 -6 -v -L -t 1 -i 3 -w 2 ff02::1')
+    printf '%s\n' \
+      '64 bytes from fe80::30%en0: icmp_seq=1 ttl=64' \
+      '64 bytes from fe80::31%en0: icmp_seq=1 ttl=64 (DUP!)' \
+      '64 bytes from fe80::2%en0: icmp_seq=1 ttl=64 (DUP!)' \
+      '64 bytes from fe80::33%other: icmp_seq=1 ttl=64 (DUP!)' \
+      'From fe80::99%en0 icmp_seq=1 Destination unreachable' ;;
+  *) printf 'unexpected probe: %s\n' "$*" >&2; exit 2 ;;
+esac
+"#);
+
+    let json: Value =
+        serde_json::from_slice(&cmds.success(&["--discover", "en0", "--json"])).unwrap();
+    assert_eq!(json["active_discovery"]["ipv4_probes"], 4);
+    assert_eq!(
+        json["active_discovery"]["skipped_ipv4_prefixes"],
+        serde_json::json!(["10.0.0.3/16", "192.0.2.3/29"])
+    );
+    let hosts = json["hosts"].as_array().unwrap();
+    let host = |ip: &str| {
+        hosts
+            .iter()
+            .find(|row| row["interface"] == "en0" && row["ip"] == ip)
+    };
+    assert_eq!(
+        host("192.168.1.4").unwrap()["neighbor_cache"][0]["mac"],
+        "02:00:00:00:00:04"
+    );
+    assert_eq!(host("192.168.1.4").unwrap()["icmp_echo_reply"], false);
+    for ip in ["192.168.1.1", "fe80::30", "fe80::31"] {
+        assert_eq!(host(ip).unwrap()["icmp_echo_reply"], true);
+    }
+    assert_eq!(host("fe80::2").unwrap()["icmp_echo_reply"], false);
+    for ip in ["192.168.1.5", "fe80::33", "fe80::99"] {
+        assert!(host(ip).is_none(), "reported unobserved address {ip}");
+    }
+
+    let svg = String::from_utf8(cmds.success(&["--discover", "en0", "--svg"])).unwrap();
+    assert!(svg.contains("Active discovery: en0") && svg.contains("ICMP echo reply"));
+    assert!(svg.contains(r#"<circle class="echo""#));
+    assert!(svg.contains("No addresses observed on this interface."));
+    let rejected = cmds.run(&["--discover", "tun0"]);
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("ARP-capable interface"));
+
+    let args = ["--discover", "en0", "--scan-discovered-ports"];
+    let batch: Value =
+        serde_json::from_slice(&cmds.success(&[args[0], args[1], args[2], "--json"])).unwrap();
+    let targets = batch["discovered_port_scans"]["targets"]
+        .as_array()
+        .unwrap();
+    let ips: Vec<_> = targets
+        .iter()
+        .map(|target| target["ip"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        ips,
+        [
+            "192.168.1.1",
+            "192.168.1.4",
+            "203.0.113.10",
+            "fe80::30",
+            "fe80::31"
+        ]
+    );
+    assert!(targets.iter().all(|target| target["status"] == "skipped"));
+    assert!(
+        targets[2]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("private or link-local")
+    );
+    for format in [None, Some("--svg")] {
+        let mut command = args.to_vec();
+        command.extend(format);
+        let output = String::from_utf8(cmds.success(&command)).unwrap();
+        assert!(output.contains("TCP scans of discovered addresses"));
+        assert!(output.contains("not directly connected"));
+    }
+    for (args, message) in [
+        (&["--scan-discovered-ports"][..], "requires --discover"),
+        (
+            &["--ports", "445"][..],
+            "requires --scan-ports or --scan-discovered-ports",
+        ),
+        (
+            &[
+                "--scan-discovered-ports",
+                "--discover",
+                "en0",
+                "--scan-ports",
+                "en0",
+                "192.168.1.4",
+            ][..],
+            "mutually exclusive",
+        ),
+    ] {
+        let rejected = cmds.run(args);
+        assert!(!rejected.status.success());
+        assert!(String::from_utf8_lossy(&rejected.stderr).contains(message));
+    }
+}
+
+#[test]
+fn rejects_port_scan_targets_outside_the_selected_link() {
+    let cmds = Fixture::new("scan-scope");
+    cmds.script("ip", r#"
+case "$*" in
+  '-j -d address show')
+    printf '%s\n' '[{"ifindex":2,"ifname":"en0","link_type":"ether","flags":["UP","BROADCAST"],"addr_info":[
+      {"local":"10.0.0.2","prefixlen":24,"scope":"global"},
+      {"local":"10.0.1.2","prefixlen":24,"scope":"global"},
+      {"local":"fe80::2","prefixlen":64,"scope":"link"}
+    ]}]' ;;
+  '-j -4 route get 10.0.1.4 oif en0 ipproto tcp')
+    printf '%s\n' '[{"dst":"10.0.1.4","dev":"en0","gateway":"10.0.0.1"}]' ;;
+  '-j -6 route get fe80::5 oif en0 ipproto tcp')
+    printf '%s\n' '[{"dst":"fe80::5","dev":"en1"}]' ;;
+  *) exit 4 ;;
+esac
+"#);
+    for (target, message) in [
+        ("203.0.113.4", "must be a private or link-local IP"),
+        ("10.0.1.4", "is not directly connected"),
+        ("10.0.2.4", "is not directly connected"),
+        ("10.0.0.255", "is not directly connected"),
+        ("fe80::5", "is not directly connected"),
+    ] {
+        let output = cmds.run(&["--scan-ports", "en0", target, "--json"]);
+        assert!(!output.status.success() && output.stdout.is_empty());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(message), "{target}: {stderr}");
+    }
+}
+
+#[test]
+fn rejects_invalid_tcp_port_selections_before_network_access() {
+    let cmds = Fixture::new("scan-port-selection");
+    for (list, expected) in [
+        ("", "invalid TCP port"),
+        ("22,,445", "invalid TCP port"),
+        ("65536", "invalid TCP port"),
+        ("0", "invalid TCP port"),
+        ("445-139", "descending TCP port range"),
+        ("1-65", "at most 64 distinct TCP ports"),
+        ("extended,10000-10014", "at most 64 distinct TCP ports"),
+    ] {
+        let output = cmds.run(&[
+            "--scan-ports",
+            "en0",
+            "192.168.1.4",
+            "--ports",
+            list,
+            "--json",
+        ]);
+        assert!(!output.status.success() && output.stdout.is_empty());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(expected), "{list:?}: {stderr}");
+    }
+}
