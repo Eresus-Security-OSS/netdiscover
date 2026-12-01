@@ -25,7 +25,7 @@ cargo run -- --discover wlan0
 cargo run -- --discover wlan0 --scan-discovered-ports --svg > network.svg
 ```
 
-Open `network.svg` in a browser. The branches group addresses by the interface where they were observed; they do not show physical links. Use `--json` instead of `--svg` for machine-readable output. Without either flag, the report is plain text. Add `--mdns-cache` to include services known to Avahi; browsing or resolution may send mDNS queries.
+Open `network.svg` in a browser. Interface lanes group addresses by where they were observed, not by physical links. A filled dot marks an ICMP echo reply or accepted TCP connection; cache, DHCP, and mDNS evidence do not verify reachability. Use `--json` instead of `--svg` for machine-readable output. Without either flag, the report is plain text. Add `--mdns-cache` to include services known to Avahi; browsing or resolution may send mDNS queries.
 
 ## Group addresses by device
 

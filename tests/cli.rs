@@ -527,6 +527,7 @@ esac
     let group = svg
         .split("<g class=\"device\">")
         .find(|section| section.contains("MAC 02:00:00:00:00:20 · 3 addresses"))
+        .and_then(|section| section.split(r#"<g class="address-grid">"#).next())
         .unwrap();
     assert!(
         group.contains("192.168.1.20")
@@ -534,4 +535,5 @@ esac
             && group.contains("fe80::20 on en0")
     );
     assert!(!group.contains("fe80::20 on en1") && !group.contains("192.168.1.24"));
+    assert!(svg.contains(">Conflicting MAC evidence<"));
 }
