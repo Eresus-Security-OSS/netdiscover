@@ -1,5 +1,8 @@
 mod devices;
 mod diagram;
+mod snapshot_diff;
+
+pub(crate) use snapshot_diff::compare_snapshots;
 
 use std::{
     error::Error,

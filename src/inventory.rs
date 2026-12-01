@@ -66,6 +66,17 @@ pub(crate) struct ConfiguredAddress {
     pub scope: String,
 }
 
+pub(crate) fn agreed_mac<'a>(
+    mut evidence: impl Iterator<Item = &'a str>,
+) -> Result<Option<&'a str>, ()> {
+    let first = evidence.next();
+    if evidence.all(|mac| Some(mac) == first) {
+        Ok(first)
+    } else {
+        Err(())
+    }
+}
+
 #[derive(Ord, PartialOrd, Eq, PartialEq, Serialize)]
 pub(crate) struct Neighbor {
     pub mac: String,
@@ -428,6 +439,7 @@ pub(crate) fn collect(
             port_scan::scan(interface, index, ip, ports)
                 .map(|result| PortScan {
                     interface: interface.to_owned(),
+                    checked_tcp_ports: ports.iter().map(|&(port, _)| port).collect(),
                     result,
                 })
                 .map_err(|error| format!("TCP port scan of {ip} on {interface:?}: {error}"))

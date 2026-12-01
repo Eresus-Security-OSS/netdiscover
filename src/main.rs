@@ -12,6 +12,7 @@ Usage: netdiscover [--json | --svg] [--group-devices] [--discover IFACE] [--mdns
                    [--scan-ports IFACE IP | --scan-discovered-ports]
                    [--ports LIST]
                    [--dhcp-leases IFACE FILE]...
+       netdiscover --diff OLD.json NEW.json [--json]
 
 Snapshot local Linux interfaces, the ARP/NDP cache, and TCP/UDP socket bindings.
 Requires ip and ss from iproute2. The default does not send probes.
@@ -41,6 +42,8 @@ Requires ip and ss from iproute2. The default does not send probes.
   --dhcp-leases IFACE FILE
                 Import dnsmasq leases for an interface. Repeat for more files.
                 Imported leases do not trigger probes or prove reachability.
+  --diff OLD.json NEW.json
+                Compare saved inventories offline. Output text or --json.
   -h, --help    Show this help
 ";
 
@@ -53,6 +56,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     let mut scan_discovered = false;
     let mut ports = None;
     let mut leases = Vec::new();
+    let mut diff = None;
     let mut args = env::args_os().skip(1);
     while let Some(arg) = args.next() {
         let requested = match arg.to_str() {
@@ -123,6 +127,19 @@ fn run() -> Result<(), Box<dyn Error>> {
                 leases.push((interface, std::path::PathBuf::from(path)));
                 continue;
             }
+            Some("--diff") => {
+                if diff.is_some() {
+                    return Err("provide one pair of snapshot files to --diff".into());
+                }
+                let [Some(old), Some(new)] = std::array::from_fn(|_| {
+                    args.next()
+                        .filter(|arg| !arg.is_empty() && !arg.to_string_lossy().starts_with("--"))
+                }) else {
+                    return Err("--diff requires an old and a new JSON snapshot".into());
+                };
+                diff = Some((std::path::PathBuf::from(old), std::path::PathBuf::from(new)));
+                continue;
+            }
             Some("-h" | "--help") => {
                 print!("{HELP}");
                 return Ok(());
@@ -133,6 +150,23 @@ fn run() -> Result<(), Box<dyn Error>> {
             return Err("--json and --svg are mutually exclusive".into());
         }
         format = requested;
+    }
+
+    if let Some((old, new)) = diff {
+        if matches!(format, Format::Svg)
+            || group_devices
+            || mdns
+            || discover.is_some()
+            || scan.is_some()
+            || scan_discovered
+            || ports.is_some()
+            || !leases.is_empty()
+        {
+            return Err(
+                "--diff cannot be combined with inventory options; only --json is supported".into(),
+            );
+        }
+        return report::compare_snapshots(&old, &new, format == Format::Json, io::stdout().lock());
     }
 
     if scan_discovered && discover.is_none() {
