@@ -7,6 +7,7 @@ use std::{
 use crate::inventory::{Host, Interface, Inventory, Socket};
 use crate::port_scan::{DiscoveredPortScans, PortScan, ScanResult, TargetScan};
 
+use super::devices::Device;
 use super::{LeaseDetails, Visible};
 
 const WIDTH: usize = 1000;
@@ -17,6 +18,7 @@ const NODE_X: usize = 276;
 const NODE_WIDTH: usize = 338;
 const COLUMN_STEP: usize = 358;
 const ROW_STEP: usize = 128;
+const DEVICE_HEADER: usize = 36;
 const SECTION_GAP: usize = 24;
 const SOCKET_ROW: usize = 42;
 const SCAN_ROW: usize = 28;
@@ -31,6 +33,7 @@ const STYLE: &str = r#"  <style>
     .ip { font-size: 12px; font-weight: 700; }
     .port { font-weight: 650; }
     .panel { fill: #fff; stroke: #bdcad8; }
+    .device-band { fill: #e2ebf4; stroke: #bdcad8; }
     .trace { fill: none; stroke: #718aa4; }
     .echo { fill: #186458; }
     .observed { fill: none; stroke: #465b71; }
@@ -40,25 +43,47 @@ const STYLE: &str = r#"  <style>
 struct Branch<'a> {
     link: Option<&'a Interface>,
     hosts: Vec<&'a Host>,
+    devices: Vec<&'a Device<'a>>,
 }
 
 impl Branch<'_> {
     fn height(&self) -> usize {
-        ROW_STEP * self.hosts.len().div_ceil(2).max(1)
+        if self.devices.is_empty() {
+            ROW_STEP * self.hosts.len().div_ceil(2).max(1)
+        } else {
+            self.devices
+                .iter()
+                .map(|device| device_height(device))
+                .sum()
+        }
     }
 }
 
-pub(super) fn write(inventory: &Inventory, mut out: impl Write) -> io::Result<()> {
+pub(super) fn write(
+    inventory: &Inventory,
+    devices: Option<&[Device<'_>]>,
+    mut out: impl Write,
+) -> io::Result<()> {
     let mut branches = BTreeMap::<&str, Branch<'_>>::new();
     for (name, link) in &inventory.interfaces {
         branches.entry(name).or_default().link = Some(link);
     }
-    for host in &inventory.hosts {
-        branches
-            .entry(&host.interface)
-            .or_default()
-            .hosts
-            .push(host);
+    if let Some(devices) = devices {
+        for device in devices {
+            branches
+                .entry(device.interface)
+                .or_default()
+                .devices
+                .push(device);
+        }
+    } else {
+        for host in &inventory.hosts {
+            branches
+                .entry(&host.interface)
+                .or_default()
+                .hosts
+                .push(host);
+        }
     }
 
     let network_height = if branches.is_empty() {
@@ -108,15 +133,18 @@ pub(super) fn write(inventory: &Inventory, mut out: impl Write) -> io::Result<()
         "heading",
         format_args!("Local network map"),
     )?;
+    let (count, units) = match devices {
+        Some(devices) => (devices.len(), "device groups"),
+        None => (inventory.hosts.len(), "scoped addresses"),
+    };
     label(
         &mut out,
         LEFT,
         78,
         "meta",
         format_args!(
-            "{} interfaces / {} scoped addresses · Branches show observation scope, not physical links.",
+            "{} interfaces / {count} {units} · Branches show observation scope, not physical links.",
             branches.len(),
-            inventory.hosts.len()
         ),
     )?;
     if let Some(discovery) = &inventory.active_discovery {
@@ -219,7 +247,20 @@ fn interface_branch(
     }
     writeln!(out, "</title>")?;
 
-    if branch.hosts.is_empty() {
+    if let Some(last) = branch.devices.last() {
+        let tail = top + branch.height() - device_height(last) + 16;
+        writeln!(
+            out,
+            r#"    <path class="trace" d="M226 {start}H{SPINE}M{SPINE} {}V{}"/>"#,
+            top + 16,
+            tail.max(start)
+        )?;
+        let mut y = top;
+        for device in &branch.devices {
+            device_node(out, y, device)?;
+            y += device_height(device);
+        }
+    } else if branch.hosts.is_empty() {
         label(
             out,
             NODE_X,
@@ -248,9 +289,7 @@ fn interface_branch(
             if hosts.len() == 2 {
                 writeln!(out, r#"    <path class="trace" d="M{last} {}v10"/>"#, y + 8)?;
             }
-            for (column, host) in hosts.iter().enumerate() {
-                address_node(out, NODE_X + column * COLUMN_STEP, y + 18, host)?;
-            }
+            address_row(out, y + 18, hosts)?;
         }
     }
 
@@ -276,7 +315,11 @@ fn interface_branch(
         label(out, LEFT + 16, card_top + 67, "mono", format_args!("{mac}"))?;
     }
     let vlan = branch.link.and_then(|link| link.vlan_id);
-    let count = branch.hosts.len();
+    let count = if branch.devices.is_empty() {
+        branch.hosts.len()
+    } else {
+        branch.devices.iter().map(|device| device.hosts.len()).sum()
+    };
     let noun = if count == 1 { "address" } else { "addresses" };
     if let Some(id) = vlan {
         label(
@@ -296,6 +339,44 @@ fn interface_branch(
         )?;
     }
     writeln!(out, "  </g>")
+}
+
+fn device_height(device: &Device<'_>) -> usize {
+    DEVICE_HEADER + ROW_STEP * device.hosts.len().div_ceil(2)
+}
+
+fn device_node(out: &mut impl Write, y: usize, device: &Device<'_>) -> io::Result<()> {
+    writeln!(out, r#"    <g class="device">"#)?;
+    let height = device_height(device) - 12;
+    let center = y + 16;
+    writeln!(
+        out,
+        r#"      <path class="trace" d="M{SPINE} {center}H266"/>"#
+    )?;
+    writeln!(
+        out,
+        r#"      <rect class="device-band" x="266" y="{y}" width="716" height="{height}" rx="12"/>"#
+    )?;
+    let count = device.hosts.len();
+    let noun = if count == 1 { "address" } else { "addresses" };
+    label(
+        out,
+        NODE_X + 5,
+        y + 23,
+        "mono ip",
+        format_args!("{} · {count} {noun}", device.identity),
+    )?;
+    for (row, hosts) in device.hosts.chunks(2).enumerate() {
+        address_row(out, y + DEVICE_HEADER + row * ROW_STEP, hosts)?;
+    }
+    writeln!(out, "    </g>")
+}
+
+fn address_row(out: &mut impl Write, y: usize, hosts: &[&Host]) -> io::Result<()> {
+    for (column, host) in hosts.iter().enumerate() {
+        address_node(out, NODE_X + column * COLUMN_STEP, y, host)?;
+    }
+    Ok(())
 }
 
 fn address_node(out: &mut impl Write, x: usize, y: usize, host: &Host) -> io::Result<()> {
