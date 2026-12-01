@@ -1,3 +1,4 @@
+mod devices;
 mod diagram;
 
 use std::{
@@ -6,8 +7,19 @@ use std::{
     io::{self, Write},
 };
 
-use crate::inventory::{Inventory, Lease};
+use serde::Serialize;
+
+use crate::inventory::{Host, Inventory, Lease};
 use crate::port_scan::{ScanResult, TargetScan};
+
+use devices::Device;
+
+#[derive(Serialize)]
+struct GroupedReport<'a> {
+    #[serde(flatten)]
+    inventory: &'a Inventory,
+    devices: &'a [Device<'a>],
+}
 
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub(crate) enum Format {
@@ -19,15 +31,21 @@ pub(crate) enum Format {
 pub(crate) fn write(
     inventory: &Inventory,
     format: Format,
+    group_devices: bool,
     mut out: impl Write,
 ) -> Result<(), Box<dyn Error>> {
+    let devices = group_devices.then(|| devices::group(inventory));
     match format {
-        Format::Text => text(inventory, &mut out)?,
+        Format::Text => text(inventory, devices.as_deref(), &mut out)?,
         Format::Json => {
-            serde_json::to_writer_pretty(&mut out, inventory)?;
+            if let Some(devices) = devices.as_deref() {
+                serde_json::to_writer_pretty(&mut out, &GroupedReport { inventory, devices })?;
+            } else {
+                serde_json::to_writer_pretty(&mut out, inventory)?;
+            }
             writeln!(out)?;
         }
-        Format::Svg => diagram::write(inventory, &mut out)?,
+        Format::Svg => diagram::write(inventory, devices.as_deref(), &mut out)?,
     }
     out.flush()?;
     Ok(())
@@ -72,7 +90,11 @@ impl fmt::Display for LeaseDetails<'_> {
     }
 }
 
-fn text(inventory: &Inventory, mut out: impl Write) -> io::Result<()> {
+fn text(
+    inventory: &Inventory,
+    devices: Option<&[Device<'_>]>,
+    mut out: impl Write,
+) -> io::Result<()> {
     writeln!(out, "Local network inventory")?;
     writeln!(
         out,
@@ -116,71 +138,24 @@ fn text(inventory: &Inventory, mut out: impl Write) -> io::Result<()> {
         writeln!(out)?;
     }
 
-    writeln!(out, "\nAddresses (by interface)")?;
-    if inventory.hosts.is_empty() {
-        writeln!(out, "  (none)")?;
-    }
-    for host in &inventory.hosts {
-        let obs = &host.observations;
-        writeln!(out, "  {}  [{}]", host.ip, Visible(&host.interface))?;
-        if let Some(address) = &obs.configured_address {
-            write!(
-                out,
-                "    Configured /{} scope {}",
-                address.prefix_len,
-                Visible(&address.scope)
-            )?;
-            if let Some(mac) = inventory
-                .interfaces
-                .get(&host.interface)
-                .and_then(|link| link.mac.as_deref())
-            {
-                write!(out, " MAC {mac}")?;
+    if let Some(devices) = devices {
+        writeln!(out, "\nDevice groups (by interface and MAC)")?;
+        if devices.is_empty() {
+            writeln!(out, "  (none)")?;
+        }
+        for device in devices {
+            writeln!(out, "  [{}] {}", Visible(device.interface), device.identity)?;
+            for host in &device.hosts {
+                address_text(&mut out, inventory, host, "  ")?;
             }
-            writeln!(out)?;
         }
-        if obs.icmp_echo_reply {
-            writeln!(out, "    ICMP echo reply")?;
+    } else {
+        writeln!(out, "\nAddresses (by interface)")?;
+        if inventory.hosts.is_empty() {
+            writeln!(out, "  (none)")?;
         }
-        if obs.tcp_connect_succeeded {
-            writeln!(out, "    TCP connection accepted")?;
-        }
-        for neighbor in &obs.neighbor_cache {
-            write!(out, "    Neighbor cache: MAC {}", neighbor.mac)?;
-            for state in &neighbor.states {
-                write!(out, " {}", Visible(state))?;
-            }
-            writeln!(out)?;
-        }
-        for lease in &obs.dhcp_leases {
-            writeln!(out, "    {}", LeaseDetails(lease))?;
-        }
-        for service in &obs.mdns_services {
-            write!(
-                out,
-                "    mDNS advertised: {}",
-                Visible(&service.service_type)
-            )?;
-            if let Some(port) = service.port {
-                write!(out, " {}/{port}", service.transport)?;
-            }
-            writeln!(
-                out,
-                " {} ({})",
-                Visible(&service.instance),
-                Visible(&service.hostname)
-            )?;
-        }
-        for fingerprint in &obs.fingerprints {
-            if fingerprint.kind == "local_os" {
-                writeln!(out, "    Local OS: {}", fingerprint.label)?;
-            } else {
-                writeln!(
-                    out,
-                    "    Device hint: {} ({})",
-                    fingerprint.label, fingerprint.evidence
-                )?;
-            }
+        for host in &inventory.hosts {
+            address_text(&mut out, inventory, host, "")?;
         }
     }
     if !inventory.mdns_cache_requested {
@@ -249,6 +224,76 @@ fn text(inventory: &Inventory, mut out: impl Write) -> io::Result<()> {
             socket.state,
             Visible(&socket.bind_address)
         )?;
+    }
+    Ok(())
+}
+
+fn address_text(
+    mut out: impl Write,
+    inventory: &Inventory,
+    host: &Host,
+    indent: &str,
+) -> io::Result<()> {
+    let obs = &host.observations;
+    writeln!(out, "{indent}  {}  [{}]", host.ip, Visible(&host.interface))?;
+    if let Some(address) = &obs.configured_address {
+        write!(
+            out,
+            "{indent}    Configured /{} scope {}",
+            address.prefix_len,
+            Visible(&address.scope)
+        )?;
+        if let Some(mac) = inventory
+            .interfaces
+            .get(&host.interface)
+            .and_then(|link| link.mac.as_deref())
+        {
+            write!(out, " MAC {mac}")?;
+        }
+        writeln!(out)?;
+    }
+    if obs.icmp_echo_reply {
+        writeln!(out, "{indent}    ICMP echo reply")?;
+    }
+    if obs.tcp_connect_succeeded {
+        writeln!(out, "{indent}    TCP connection accepted")?;
+    }
+    for neighbor in &obs.neighbor_cache {
+        write!(out, "{indent}    Neighbor cache: MAC {}", neighbor.mac)?;
+        for state in &neighbor.states {
+            write!(out, " {}", Visible(state))?;
+        }
+        writeln!(out)?;
+    }
+    for lease in &obs.dhcp_leases {
+        writeln!(out, "{indent}    {}", LeaseDetails(lease))?;
+    }
+    for service in &obs.mdns_services {
+        write!(
+            out,
+            "{indent}    mDNS advertised: {}",
+            Visible(&service.service_type)
+        )?;
+        if let Some(port) = service.port {
+            write!(out, " {}/{port}", service.transport)?;
+        }
+        writeln!(
+            out,
+            " {} ({})",
+            Visible(&service.instance),
+            Visible(&service.hostname)
+        )?;
+    }
+    for fingerprint in &obs.fingerprints {
+        if fingerprint.kind == "local_os" {
+            writeln!(out, "{indent}    Local OS: {}", fingerprint.label)?;
+        } else {
+            writeln!(
+                out,
+                "{indent}    Device hint: {} ({})",
+                fingerprint.label, fingerprint.evidence
+            )?;
+        }
     }
     Ok(())
 }

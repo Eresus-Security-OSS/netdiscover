@@ -462,3 +462,76 @@ esac
     assert!(!malformed.status.success() && malformed.stdout.is_empty());
     assert!(String::from_utf8_lossy(&malformed.stderr).contains("line 2: invalid Ethernet MAC"));
 }
+
+#[test]
+fn groups_by_unambiguous_mac_within_each_interface() {
+    let cmds = Fixture::new("devices");
+    cmds.script(
+        "ip",
+        r#"
+case "$*" in
+  '-j -d address show') printf '%s\n' '[
+    {"ifindex":2,"ifname":"en0","link_type":"ether","address":"02:00:00:00:00:01","addr_info":[
+      {"local":"192.168.1.1","prefixlen":24,"scope":"global"},
+      {"local":"fe80::1","prefixlen":64,"scope":"link"}]},
+    {"ifindex":3,"ifname":"en1","link_type":"ether"}
+  ]' ;;
+  '-j neighbor show') printf '%s\n' '[
+    {"dst":"192.168.1.20","dev":"en0","lladdr":"02:00:00:00:00:20","state":["STALE"]},
+    {"dst":"fe80::20","dev":"en0","lladdr":"02:00:00:00:00:20","state":["REACHABLE"]},
+    {"dst":"fe80::20","dev":"en1","lladdr":"02:00:00:00:00:20","state":["STALE"]},
+    {"dst":"192.168.1.24","dev":"en0","lladdr":"02:00:00:00:00:20","state":["STALE"]}
+  ]' ;;
+  *) exit 4 ;;
+esac
+"#,
+    );
+    cmds.script("ss", "exit 0");
+    let leases = cmds.0.join("devices.leases");
+    fs::write(
+        &leases,
+        "0 02:00:00:00:00:20 192.168.1.21 lease-only *\n\
+         0 02:00:00:00:00:40 192.168.1.24 conflicting *\n\
+         0 1 fd00::30 same-name *\n\
+         0 2 fd00::31 same-name *\n",
+    )
+    .unwrap();
+    let args = ["--dhcp-leases", "en0", leases.to_str().unwrap()];
+    let flat: Value =
+        serde_json::from_slice(&cmds.success(&[&args[..], &["--json"]].concat())).unwrap();
+    assert!(flat.get("devices").is_none());
+    let mut grouped: Value = serde_json::from_slice(
+        &cmds.success(&[&args[..], &["--group-devices", "--json"]].concat()),
+    )
+    .unwrap();
+    let devices = grouped.as_object_mut().unwrap().remove("devices").unwrap();
+    assert_eq!(grouped, flat, "grouping changed the underlying inventory");
+    assert_eq!(
+        devices,
+        serde_json::json!([
+            {"interface":"en0","mac_status":"known","mac":"02:00:00:00:00:01","addresses":["192.168.1.1","fe80::1"]},
+            {"interface":"en0","mac_status":"known","mac":"02:00:00:00:00:20","addresses":["192.168.1.20","192.168.1.21","fe80::20"]},
+            {"interface":"en0","mac_status":"missing","addresses":["fd00::30"]},
+            {"interface":"en0","mac_status":"missing","addresses":["fd00::31"]},
+            {"interface":"en0","mac_status":"conflicting","addresses":["192.168.1.24"]},
+            {"interface":"en1","mac_status":"known","mac":"02:00:00:00:00:20","addresses":["fe80::20"]},
+        ])
+    );
+
+    let text =
+        String::from_utf8(cmds.success(&[&args[..], &["--group-devices"]].concat())).unwrap();
+    assert!(text.contains("  [en0] MAC 02:00:00:00:00:20\n    192.168.1.20  [en0]\n"));
+    assert!(text.contains("  [en0] Conflicting MAC evidence\n    192.168.1.24  [en0]\n"));
+    let svg = String::from_utf8(cmds.success(&[&args[..], &["--group-devices", "--svg"]].concat()))
+        .unwrap();
+    let group = svg
+        .split("<g class=\"device\">")
+        .find(|section| section.contains("MAC 02:00:00:00:00:20 · 3 addresses"))
+        .unwrap();
+    assert!(
+        group.contains("192.168.1.20")
+            && group.contains("192.168.1.21")
+            && group.contains("fe80::20 on en0")
+    );
+    assert!(!group.contains("fe80::20 on en1") && !group.contains("192.168.1.24"));
+}

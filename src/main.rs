@@ -8,7 +8,7 @@ use std::{env, error::Error, io, net::IpAddr, process::ExitCode};
 use report::Format;
 
 const HELP: &str = "\
-Usage: netdiscover [--json | --svg] [--discover IFACE] [--mdns-cache]
+Usage: netdiscover [--json | --svg] [--group-devices] [--discover IFACE] [--mdns-cache]
                    [--scan-ports IFACE IP | --scan-discovered-ports]
                    [--ports LIST]
                    [--dhcp-leases IFACE FILE]...
@@ -18,6 +18,8 @@ Requires ip and ss from iproute2. The default does not send probes.
 
   --json        Write structured inventory to stdout
   --svg         Write a standalone SVG inventory to stdout
+  --group-devices
+                Group addresses by interface and MAC in the report.
   --discover IFACE
                 Probe one up, ARP-capable interface using iputils ping.
                 Sweep private or link-local IPv4 /22–/31 prefixes (up to
@@ -44,6 +46,7 @@ Requires ip and ss from iproute2. The default does not send probes.
 
 fn run() -> Result<(), Box<dyn Error>> {
     let mut format = Format::Text;
+    let mut group_devices = false;
     let mut mdns = false;
     let mut discover = None;
     let mut scan = None;
@@ -55,6 +58,10 @@ fn run() -> Result<(), Box<dyn Error>> {
         let requested = match arg.to_str() {
             Some("--json") => Format::Json,
             Some("--svg") => Format::Svg,
+            Some("--group-devices") => {
+                group_devices = true;
+                continue;
+            }
             Some("--discover") => {
                 if discover.is_some() {
                     return Err("select one interface with --discover".into());
@@ -147,7 +154,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         ports.as_deref().unwrap_or(port_scan::COMMON_TCP),
         &leases,
     )?;
-    report::write(&inventory, format, io::stdout().lock())?;
+    report::write(&inventory, format, group_devices, io::stdout().lock())?;
     Ok(())
 }
 
